@@ -43,10 +43,10 @@ class TradeIntent:
             raise ValueError("side must be BUY/SELL/LONG/SHORT")
         if order_type not in {"MARKET", "LIMIT", "STOP", "STOP_LIMIT"}:
             raise ValueError(f"Unsupported order type: {self.order_type!r}")
-        if environment not in {"binance_demo", "binance_testnet", "mt5_demo", "ctrader_demo"}:
-            raise ValueError("Only Binance Demo/Testnet, MT5 Demo and cTrader Demo environments are allowed")
-        if venue == "binance" and environment not in {"binance_demo", "binance_testnet"}:
-            raise ValueError("Binance venue requires a Binance Demo or Testnet environment")
+        if environment not in {"binance_demo", "mt5_demo", "ctrader_demo"}:
+            raise ValueError("Only Binance Demo, MT5 Demo and cTrader Demo environments are allowed")
+        if venue == "binance" and environment != "binance_demo":
+            raise ValueError("Binance venue requires a Binance Demo environment")
         if venue == "mt5" and environment != "mt5_demo":
             raise ValueError("MT5 venue is restricted to the demo environment")
         if venue == "ctrader" and environment != "ctrader_demo":
@@ -61,6 +61,12 @@ class TradeIntent:
             for label, value in (("stop_loss", self.stop_loss), ("take_profit", self.take_profit)):
                 if not math.isfinite(float(value)) or float(value) <= 0:
                     raise ValueError(f"{label} must be finite and positive for entry orders")
+            stop_loss = float(self.stop_loss)
+            take_profit = float(self.take_profit)
+            if side in {"BUY", "LONG"} and stop_loss >= take_profit:
+                raise ValueError("stop_loss must be below take_profit for long entry orders")
+            if side in {"SELL", "SHORT"} and stop_loss <= take_profit:
+                raise ValueError("stop_loss must be above take_profit for short entry orders")
         if self.limit_price is not None and (not math.isfinite(float(self.limit_price)) or float(self.limit_price) <= 0):
             raise ValueError("limit_price must be finite and positive")
         object.__setattr__(self, "venue", venue)

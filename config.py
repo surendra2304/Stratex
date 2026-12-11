@@ -20,7 +20,7 @@ if '\ufeffAPI_KEY' in os.environ:
 
 # --- Binance environment and credentials ---
 # Current Demo Trading keys take precedence only when that environment is explicitly selected.
-# Credentials from the legacy Testnet must never be silently reused.
+# Credentials from the retired classic-testnet venue must never be silently reused.
 BINANCE_DEMO_TRADING = os.getenv("BINANCE_DEMO_TRADING", "false").strip().lower() in {"1", "true", "yes", "on"}
 if BINANCE_DEMO_TRADING:
     API_KEY = os.getenv("BINANCE_API_KEY", "").strip().strip(chr(34) + chr(39))
@@ -28,16 +28,12 @@ if BINANCE_DEMO_TRADING:
 else:
     API_KEY = (
         os.getenv("API_KEY")
-        or os.getenv("BINANCE_TESTNET_API_KEY")
-        or os.getenv("TESTNET_API_KEY")
         or os.getenv("BINANCE_API_KEY")
         or ""
     ).strip().strip(chr(34) + chr(39))
     SECRET_KEY = (
         os.getenv("SECRET_KEY")
         or os.getenv("BINANCE_SECRET_KEY")
-        or os.getenv("BINANCE_TESTNET_SECRET_KEY")
-        or os.getenv("TESTNET_SECRET_KEY")
         or os.getenv("BINANCE_API_SECRET")
         or os.getenv("BINANCE_SECRET")
         or ""
@@ -65,11 +61,14 @@ TESTNET_ADVISORY_ENABLED = os.getenv("TESTNET_ADVISORY_ENABLED", "False").lower(
 TESTNET_ADVISORY_SHADOW_MODE = os.getenv("TESTNET_ADVISORY_SHADOW_MODE", "True").lower() == "true"
 TESTNET_ADVISORY_MAX_DRAWDOWN_PCT = float(os.getenv("TESTNET_ADVISORY_MAX_DRAWDOWN_PCT", "0.15"))  # 15% hard cutoff for AI advisory
 # BINANCE_DEMO_TRADING switches endpoints only when fresh Demo Trading credentials
-# are configured. Credentials are not inferred from the legacy testnet variables.
-BASE_URL = "https://demo-api.binance.com" if BINANCE_DEMO_TRADING else "https://testnet.binance.vision"
-WS_URL = "wss://ws-api.testnet.binance.vision/ws-api/v3"
-FUTURES_BASE_URL = "https://demo-fapi.binance.com" if BINANCE_DEMO_TRADING else "https://testnet.binancefuture.com"
-FUTURES_WS_URL = "wss://demo-fstream.binance.com/ws" if BINANCE_DEMO_TRADING else "wss://stream.binancefuture.com/ws"
+# are configured. Demo Trading is the only Binance Futures venue: the
+# classic-testnet venue was retired by owner decision 2026-11-15
+# (TASK-STR-RETIRE-001) and excised here (TASK-STR-FWD-032), so these hosts
+# no longer fall back to the retired venue.
+BASE_URL = "https://demo-api.binance.com"
+WS_URL = "wss://demo-api.binance.com/ws-api/v3"
+FUTURES_BASE_URL = "https://demo-fapi.binance.com"
+FUTURES_WS_URL = "wss://demo-fstream.binance.com/ws"
 
 # --- Futures Configuration ---
 FUTURES_LEVERAGE = int(os.getenv("FUTURES_LEVERAGE", "5"))  # Default 5x leverage for testnet testing
@@ -100,18 +99,15 @@ TESTNET_BASELINE_RESET_ISO = os.getenv("TESTNET_BASELINE_RESET_ISO", "2026-09-01
 # Entries here are requests, not execution authorization. The strategy registry
 # must mark an entry VALIDATED before the testnet engine loads it. At present
 # adx_ema remains OBSERVE_ONLY, so the executable set is intentionally empty.
-ACTIVE_STRATEGIES = {
-    "supertrend": ["15m", "1h", "4h"],
-    "bb_reversion": ["15m", "1h"],
-    "factory_winner_1": ["15m", "1h", "4h"],
-    "factory_winner_2": ["15m", "1h", "4h"],
-    "factory_winner_3": ["15m", "1h", "4h"],
-    "factory_winner_4": ["15m", "1h", "4h"],
-    "factory_winner_5": ["15m", "1h", "4h"],
-}
+# TASK-STR-CLEANUP-001 (2026-11-15): supertrend, bb_reversion and
+# factory_winner_1..5 were DELETED under the owner's strict evidence rule
+# (verified OOS profit factor < 1.2, TASK-STR-BT-001) — code, registry
+# entries and this candidate list. No candidates remain until forward
+# entrants are chosen from TASK-STR-RD-002 evidence.
+ACTIVE_STRATEGIES = {}
 
 # Legacy single-strategy preference; it does not override registry governance.
-ACTIVE_STRATEGY = "supertrend"
+ACTIVE_STRATEGY = "adx_ema"
 TIMEFRAME = "15m"
 ALL_ACTIVE_TIMEFRAMES = ["15m", "30m", "1h", "4h"]
 BYPASS_PROFITABILITY_GATE = os.getenv("BYPASS_PROFITABILITY_GATE", "False").lower() == "true"  # Enforces positive mathematical edge calculation by default
@@ -127,10 +123,38 @@ MAX_TESTNET_RISK_PER_TRADE = float(os.getenv("MAX_TESTNET_RISK_PER_TRADE", "0.01
 MAX_TESTNET_EXPOSURE = float(os.getenv("MAX_TESTNET_EXPOSURE", "0.10"))        # 10% max total notional exposure (increased from 5%)
 MAX_SINGLE_ASSET_EXPOSURE = float(os.getenv("MAX_SINGLE_ASSET_EXPOSURE", "0.03"))   # 3% max per single asset (increased from 2%)
 MAX_NET_DIRECTIONAL_EXPOSURE = float(os.getenv("MAX_NET_DIRECTIONAL_EXPOSURE", "0.06")) # 6% max net directional exposure (increased from 4%)
+
+# --- 2026-11-11 incident protections (see Stratex/docs/INCIDENT_2026-11-11_LOSSES.md) ---
+# Anti-churn bracket floor: both SL and TP distances must be >= this fraction of
+# price (0.30%), else the profitability gate rejects the signal as churn-risk.
+MIN_BRACKET_PCT = float(os.getenv("MIN_BRACKET_PCT", "0.0030"))
+# Daily-loss circuit breaker: when day PnL (realized + open) falls this fraction
+# below the day-start equity, ALL new entries are auto-paused and Telegram is
+# alerted. 3% stop on a 10k demo account caps the worst day at ~300 USD instead
+# of the unbounded bleed that produced the >2,000 USD / 12h incident.
+DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.03"))
+# Loss-streak circuit breaker (2026-09-26 tail): pause ALL new entries after
+# this many CONSECUTIVE losing trades, regardless of amount. The percent
+# breaker above cannot see a streak of small losses (the demo ledger's tail:
+# 6 losses, -$0.61 total); the streak can. A winning trade resets the count.
+LOSS_STREAK_LIMIT = int(os.getenv("LOSS_STREAK_LIMIT", "5"))
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "8"))                # Increased from 5 to 8
 MAX_OPEN_POSITIONS_AGGRESSIVE = int(os.getenv("MAX_OPEN_POSITIONS_AGGRESSIVE", "12")) # Bounded positions for aggressive mode
+# Batch-2 anti-revenge cap: max executed ENTRIES per symbol per UTC day. The
+# 5-minute cooldown alone let a losing symbol re-enter 10+ times a day;
+# this cap stops revenge-entries dead after N fills.
+MAX_TRADES_PER_SYMBOL_PER_DAY = int(os.getenv("MAX_TRADES_PER_SYMBOL_PER_DAY", "3"))
+# Batch-2 volatility-scaled sizing: risk fraction scales down when a symbol's
+# ATR% (ATR/price) exceeds the baseline, targeting constant ~1% risk per unit
+# of volatility across ATR regimes. Floor keeps extreme-vol symbols tradable.
+VOLATILITY_SCALED_SIZING = os.getenv("VOLATILITY_SCALED_SIZING", "true").lower() == "true"
+SIZING_BASELINE_ATR_PCT = float(os.getenv("SIZING_BASELINE_ATR_PCT", "0.008"))   # 0.8% of price
+SIZING_MIN_VOL_SCALE = float(os.getenv("SIZING_MIN_VOL_SCALE", "0.25"))           # never below 25% of base risk
 VOLATILITY_BUFFER = 0.15  # Scale down positions during high volatility (reduced from 0.2)
-BLOCK_SHORTS_IN_BULL_REGIME = os.getenv("BLOCK_SHORTS_IN_BULL_REGIME", "False").lower() == "true"
+# Regime filter for shorts (batch-2): shorts require a FULL bear regime
+# (close < EMA200 AND EMA50 < EMA200). The ledger showed shorts fighting the
+# dominant trend. Default true; strategy_supertrend reads the same env var.
+BLOCK_SHORTS_IN_BULL_REGIME = os.getenv("BLOCK_SHORTS_IN_BULL_REGIME", "true").lower() == "true"
 
 MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.03"))          # 3% daily loss limit (increased from 2%)
 MAX_TESTNET_DRAWDOWN_PCT = float(os.getenv("MAX_TESTNET_DRAWDOWN_PCT", "0.08"))    # 8% drawdown tolerance (increased from 5%)
@@ -194,9 +218,16 @@ OBSERVE_ONLY_COOLDOWN_SECONDS = float(os.getenv("OBSERVE_ONLY_COOLDOWN_SECONDS",
 # the exchange-side protective SL as a position moves into profit.
 # -------------------------------------------------------------------
 TRAILING_STOP_ENABLED = os.getenv("TRAILING_STOP_ENABLED", "True").lower() == "true"
-PROFIT_HARVEST_PCT = float(os.getenv("PROFIT_HARVEST_PCT", "0.015"))                      # 1.5% profit harvest trigger
-TRAIL_BREAKEVEN_TRIGGER_R = float(os.getenv("TRAIL_BREAKEVEN_TRIGGER_R", "0.4"))          # at +0.4R immediately move SL to breakeven(+fees)
-TRAIL_TRIGGER_R = float(os.getenv("TRAIL_TRIGGER_R", "0.8"))                              # at +0.8R start dynamic ATR trailing
+# Batch 2 (2026-11-11) — winner-protection audit:
+# PROFIT_HARVEST_PCT forced every winner into a market-close at +1.5% price
+# move, regardless of R. With honest priors (26.6% win rate) the whole edge
+# lives in the fat right tail (realized ~4:1 avg-win/avg-loss, TP=3R); capping
+# winners at ~1.5-2.5R while losers pay full R is mathematically negative.
+# Default now 0.0 (disabled) — breakeven lock + ATR trailing protect winners
+# instead of amputating them. Set PROFIT_HARVEST_PCT>0 to re-enable.
+PROFIT_HARVEST_PCT = float(os.getenv("PROFIT_HARVEST_PCT", "0.0"))                       # 0 = disabled (was 0.015)
+TRAIL_BREAKEVEN_TRIGGER_R = float(os.getenv("TRAIL_BREAKEVEN_TRIGGER_R", "1.0"))          # at +1.0R move SL to breakeven(+fees) (batch-2 spec; was 0.4)
+TRAIL_TRIGGER_R = float(os.getenv("TRAIL_TRIGGER_R", "1.5"))                              # at +1.5R start dynamic ATR trailing (after the BE lock, not before)
 TRAIL_ATR_MULT = float(os.getenv("TRAIL_ATR_MULT", "1.5"))                                # tight trail distance = 1.5 × ATR
 TRAIL_FEE_BUFFER_PCT = float(os.getenv("TRAIL_FEE_BUFFER_PCT", "0.002"))                  # breakeven buffer to cover round-trip fees
 TRAIL_MIN_REARM_SECONDS = float(os.getenv("TRAIL_MIN_REARM_SECONDS", "60"))               # min seconds between SL modifications per symbol
@@ -214,7 +245,7 @@ OOS_TRAIN_PCT = 0.60               # Walk-forward train %
 OOS_VAL_PCT = 0.20                 # Walk-forward validation %
 INTRABAR_RESOLUTION = "conservative" # "conservative" or "optimistic"
 
-SUPPORTED_STRATEGIES = ["scalper", "swing", "ml", "aggressor", "supertrend", "multi", "adx_ema", "adx_ema_mtf", "aggressive_scalper", "bb_reversion", "rsi_burst", "vwap_trend", "factory_winner_1", "factory_winner_2", "factory_winner_3", "factory_winner_4", "factory_winner_5", "fast1m", "fast5m", "hybrid", "bollinger", "breakout_vol"]
+SUPPORTED_STRATEGIES = ["ml", "multi", "adx_ema", "fast1m", "fast5m", "hybrid"]
 SUPPORTED_TIMEFRAMES = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"]
 VALID_MODES = ["PAPER", "TESTNET", "FUTURES"]
 
@@ -244,7 +275,6 @@ def validate_environment_safety():
         # contain the string API.BINANCE.COM/FAPI.BINANCE.COM, so they must be
         # explicitly allowlisted rather than misclassified as production.
         if k_upper in ["BASE_URL", "FUTURES_BASE_URL", "BINANCE_URL", "BINANCE_API_URL"]:
-            is_legacy_testnet = "TESTNET" in v_upper
             is_current_demo = (
                 v_upper.startswith("HTTPS://DEMO-API.BINANCE.COM")
                 or v_upper.startswith("HTTPS://DEMO-FAPI.BINANCE.COM")
@@ -252,10 +282,10 @@ def validate_environment_safety():
             looks_like_binance_production = any(
                 prod in v_upper for prod in ["API.BINANCE.COM", "FAPI.BINANCE.COM"]
             )
-            if looks_like_binance_production and not (is_legacy_testnet or is_current_demo):
+            if looks_like_binance_production and not is_current_demo:
                 raise SecurityConfigurationError(
                     f"SECURITY CRITICAL: Production Binance URL '{key}={val}' is forbidden. "
-                    "Only explicitly supported Demo Trading or Testnet endpoints are allowed."
+                    "Only explicitly supported Demo Trading endpoints are allowed."
                 )
 
 

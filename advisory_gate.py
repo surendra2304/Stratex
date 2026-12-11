@@ -7,10 +7,16 @@ CRITICAL INVARIANTS:
 3. Hardcoded validation bounds cannot be overridden from environment variables.
 4. Bounded recommendations require 8 explicit fields and are held in PENDING_AUTHORIZATION
    until separately and explicitly authorized.
+5. S-11 creator hard rules (TASK-STR-082, source item DaFKBDwJlLZ) are
+   part of the rule set: (a) retail traders cannot control the market,
+   only their own risk — enforced structurally by invariants 1-3
+   (advisory only, risk limits immutable); (b) don't take debt for
+   trading — enabling a margin/borrowing parameter is rejected, and
+   leverage may only decrease; (c) learn first, then put money in —
+   enforced by MIN_REQUIRED_TRADES (insufficient data rejects).
 """
 
 import datetime
-import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +36,20 @@ MANDATORY_BOUNDED_FIELDS = {
     "expiry",
     "authorization_required"
 }
+
+
+def _is_enabling(value: Any) -> bool:
+    """True when a parameter value switches a feature ON.
+
+    Used by the S-11 creator hard rule "don't take debt for trading":
+    enabling a margin/borrowing parameter is rejected, disabling one
+    is allowed.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in {"true", "yes", "enabled", "on", "1"}
 
 
 @dataclass
@@ -122,6 +142,27 @@ class AdvisoryGate:
         "testnet_enabled"
     }
 
+    # S-11 creator hard rules (TASK-STR-082, source item DaFKBDwJlLZ),
+    # quoted verbatim from the board acceptance. Rule (a) is enforced
+    # structurally by the advisory-only invariant and FORBIDDEN_PARAMS;
+    # rule (b) by DEBT_ENABLING_PARAMS below plus the leverage rule
+    # (leverage may only decrease); rule (c) by MIN_REQUIRED_TRADES.
+    CREATOR_HARD_RULES: tuple[str, ...] = (
+        "Retail traders cannot control the market, only their own risk.",
+        "Don't take debt for trading.",
+        "Learn first, then put money in.",
+    )
+
+    # Parameters that switch margin/borrowed-money trading on. Enabling
+    # any of them violates creator hard rule (b); disabling one is fine.
+    DEBT_ENABLING_PARAMS: frozenset = frozenset({
+        "margin_enabled",
+        "borrow_enabled",
+        "use_margin",
+        "margin_trading_enabled",
+        "leverage_enabled",
+    })
+
     # Identifying parameter families
     POSITION_SIZE_KEYWORDS: set[str] = {
         "trade_qty",
@@ -146,12 +187,17 @@ class AdvisoryGate:
         telemetry_freshness_sec: float | None = None,
         trade_count: int | None = None,
         current_drawdown_pct: float | None = None,
+        session_pnl_pct_prev: float | None = None,
+        session_pnl_pct_now: float | None = None,
+        drawdown_pct_prev: float | None = None,
+        drawdown_pct_now: float | None = None,
         inconsistent_state: bool = False,
         require_separate_auth: bool = False
     ) -> AdvisoryResult:
         """
         Validates an AIUniverseDecision against strict quantitative safety bounds,
-        telemetry freshness, sufficient data, drawdown thresholds, and consistency checks.
+        telemetry freshness, sufficient data, drawdown thresholds, consistency checks,
+        and Safety Nets stop-out onset triggers (TASK-STR-065).
         """
         decision_id = str(decision.get("decision_id", "UNKNOWN_DECISION"))
         parameter_changes = decision.get("parameter_changes", [])
@@ -165,7 +211,8 @@ class AdvisoryGate:
             "forbidden_params": list(self.FORBIDDEN_PARAMS),
             "max_telemetry_staleness_sec": self.MAX_TELEMETRY_STALENESS_SECONDS,
             "min_required_trades": self.MIN_REQUIRED_TRADES,
-            "max_drawdown_cutoff_pct": self.MAX_DRAWDOWN_CUTOFF_PCT
+            "max_drawdown_cutoff_pct": self.MAX_DRAWDOWN_CUTOFF_PCT,
+            "creator_hard_rules": list(self.CREATOR_HARD_RULES)
         }
 
         # Check: Inconsistent State (e.g. panic active or position reconciliation mismatch)
@@ -237,6 +284,51 @@ class AdvisoryGate:
                 decision_id=decision_id,
                 rationale=rationale,
                 rejected_changes=[{"change": c, "reason": "Excessive drawdown breach"} for c in parameter_changes],
+                bounds_checked=bounds_checked
+            )
+
+        # Check: Safety Nets stop-out triggers (TASK-STR-065, source item S-05).
+        # Onset / sign-change signals in the advisory layer, evaluated before
+        # any authorization or bounds logic so a stop-out condition can never
+        # be masked by an otherwise passing decision: (1) the session flips
+        # from profit to loss; (2) capital drawdown starts. Either trigger
+        # rejects the whole decision. None inputs skip that trigger, matching
+        # the telemetry / trade-count / drawdown None-skip pattern.
+        safety_net_reasons: list[str] = []
+        if (
+            session_pnl_pct_prev is not None
+            and session_pnl_pct_now is not None
+            and session_pnl_pct_prev >= 0
+            and session_pnl_pct_now < 0
+        ):
+            safety_net_reasons.append(
+                f"Session flipped from profit to loss ({session_pnl_pct_prev:.2f}% -> "
+                f"{session_pnl_pct_now:.2f}%) (TASK-STR-065 Safety Nets stop-out rule)"
+            )
+        if (
+            drawdown_pct_prev is not None
+            and drawdown_pct_now is not None
+            and drawdown_pct_prev == 0
+            and drawdown_pct_now > 0
+        ):
+            safety_net_reasons.append(
+                f"Capital drawdown started ({drawdown_pct_prev:.2f}% -> "
+                f"{drawdown_pct_now:.2f}%) (TASK-STR-065 Safety Nets stop-out rule)"
+            )
+        if safety_net_reasons:
+            rationale = "Safety Nets stop-out rule triggered: " + "; ".join(safety_net_reasons) + ". Advisory rejected."
+            get_audit_manager().record_event(
+                event_type="RECOMMENDATION_REJECTED",
+                actor="advisory_gate",
+                details={"decision_id": decision_id, "reason": "SAFETY_NETS_STOP_OUT", "triggers": safety_net_reasons},
+                rationale=rationale,
+                status="REJECTED"
+            )
+            return AdvisoryResult(
+                verdict="REJECT",
+                decision_id=decision_id,
+                rationale=rationale,
+                rejected_changes=[{"change": c, "reason": "; ".join(safety_net_reasons)} for c in parameter_changes],
                 bounds_checked=bounds_checked
             )
 
@@ -318,6 +410,15 @@ class AdvisoryGate:
 
             if target_value is None:
                 rejected_changes.append({"change": item, "reason": "Missing target proposed_value or new_value"})
+                continue
+
+            # Check: S-11 creator hard rule — don't take debt for trading.
+            if param_name in self.DEBT_ENABLING_PARAMS and _is_enabling(target_value):
+                reason = (
+                    f"Parameter '{param_name}' would enable debt-funded trading "
+                    f"(S-11 creator hard rule: {self.CREATOR_HARD_RULES[1]})"
+                )
+                rejected_changes.append({"change": item, "reason": reason})
                 continue
 
             # Check bounded recommendation attributes if present
@@ -459,6 +560,11 @@ class AdvisoryGate:
         """
         Validates a single bounded recommendation against the mandatory 8 fields and bounds.
         Returns (is_valid, rejection_reason, normalized_dict).
+
+        STR-065 parity decision: NOT-APPLICABLE. The Safety Nets stop-out
+        triggers are not evaluated here — this path receives no session PnL /
+        drawdown telemetry, so onset triggers cannot be computed. They are
+        enforced in validate(), which is the path that receives telemetry.
         """
         raw = recommendation.to_dict() if isinstance(recommendation, BoundedRecommendation) else dict(recommendation)
 
@@ -518,5 +624,12 @@ class AdvisoryGate:
         param = str(raw["parameter"]).strip().lower()
         if param in self.FORBIDDEN_PARAMS or any(f in param for f in self.FORBIDDEN_PARAMS):
             return False, f"Parameter '{param}' is in forbidden safety list.", raw
+
+        # 8. Check S-11 creator hard rule: don't take debt for trading.
+        if param in self.DEBT_ENABLING_PARAMS and _is_enabling(raw["proposed_value"]):
+            return False, (
+                f"Parameter '{param}' would enable debt-funded trading "
+                f"(S-11 creator hard rule: {self.CREATOR_HARD_RULES[1]})"
+            ), raw
 
         return True, "Valid bounded recommendation.", raw

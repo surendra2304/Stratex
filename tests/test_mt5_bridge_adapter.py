@@ -117,6 +117,22 @@ def test_mt5_entry_adapter_sends_stop_loss_take_profit_and_client_id(monkeypatch
     assert result.order_id == "501"
 
 
+@pytest.mark.parametrize("account", [
+    {"demo": True, "currency": "USD", "balance": float("nan"), "equity": 100, "margin": 0},
+    {"demo": True, "currency": "USD", "balance": 100, "equity": float("inf"), "margin": 0},
+    {"demo": True, "currency": "USD", "balance": 100, "equity": 100, "margin": -1},
+    {"demo": True, "currency": "USD", "equity": 100, "margin": 0},
+])
+def test_mt5_balance_rejects_invalid_account_values(monkeypatch, account):
+    monkeypatch.setenv("MT5_BRIDGE_ENABLED", "true")
+    adapter = MT5BridgeAdapter(
+        base_url="http://127.0.0.1:8765", token="token",
+        session=FakeSession({"ok": True, "data": account}),
+    )
+    with pytest.raises(MT5BridgeError, match="balance"):
+        adapter.get_balance()
+
+
 def test_mt5_adapter_accepts_normalized_demo_intent(monkeypatch):
     monkeypatch.setenv("MT5_BRIDGE_ENABLED", "true")
     session = SequencedFakeSession([

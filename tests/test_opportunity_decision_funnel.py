@@ -259,7 +259,7 @@ class TestOpportunityDecisionFunnel:
         assert payload["validation_status"] == "INCOMPLETE"
         assert "PAPER_LEDGER_MISSING" in payload["validation_reasons"]
         assert payload["runner_status"] == "UNAVAILABLE"
-        assert payload["storage_scope"] == "CONTAINER_LOCAL_EPHEMERAL"
+        assert payload["storage_scope"] == "HOST_LOCAL_UNREPLICATED"
         assert payload["durability_status"] == "NON_DURABLE_LOCAL_FILESYSTEM"
         assert payload["cloud_persistence_status"] == "NOT_CONFIGURED"
         assert payload["artifact_statuses"]["portfolio"] == "MISSING_OR_INVALID"

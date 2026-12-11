@@ -15,7 +15,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 import config
-from config import ACTIVE_STRATEGIES
+import daemon_book
 from data import get_candles as fetch_candles
 from logger import get_logger
 
@@ -49,6 +49,7 @@ core_blueprints = [
     ("api.algorithmic_strategy_routes", "strategy_bp"),
     ("api.portfolio_risk_routes", "risk_bp"),
     ("api.market_making_routes", "mk_bp"),
+    ("api.sector_heatmap", "sector_heatmap_bp"),
     ("api.sentiment_routes", "sentiment_bp"),
     ("api.options_routes", "options_bp"),
     ("api.real_trading_routes", "real_trading_bp"),
@@ -71,6 +72,30 @@ for bp_mod, bp_name in core_blueprints + adapter_blueprints:
     except Exception as e:
         logger.error(f"[DASHBOARD_WARN] Failed to register blueprint {bp_name} from {bp_mod}: {e}")
 
+# TASK-FRD-013: keep the FRIDAY-supervision status snapshot warm from boot.
+# Without the keeper, the first status read after a restart (or any read
+# >60 s after the previous one) pays the full engine-summary compute —
+# including autonomous-engine construction — synchronously on the request
+# thread (63 s on 2026-11-16 13:38 IST vs FRIDAY's 30 s budget). Fails
+# soft: if the keeper cannot start, reads keep the FRD-011 behaviour.
+# TASK-REL-070 follow-up: do NOT start the keeper under pytest. The keeper
+# is a production warming optimisation, not a test dependency (the read
+# path computes synchronously when cold), and starting it in a test process
+# is what the shutdown race feeds on: the root suite's repo_isolation
+# purges drop `api.*` from sys.modules while the keeper thread keeps
+# running on the orphaned module object, so pytest_sessionfinish cannot
+# reach it to stop it — the gate then aborts at interpreter shutdown
+# (runs 45157161309, 45505142262, 45756595864: all tests pass, then
+# Fatal Python error: _enter_buffered_busy ... at interpreter shutdown).
+# Tests that need the keeper call start_status_summary_keeper() directly.
+try:
+    from api.friday_supervision import start_status_summary_keeper
+
+    if "pytest" not in sys.modules:
+        start_status_summary_keeper()
+except Exception as e:
+    logger.error(f"[DASHBOARD_WARN] Status summary keeper not started: {e}")
+
 
 from api.request_guard import install_request_guards
 from api.validation import query_bool, query_choice, query_symbol, query_text
@@ -89,6 +114,7 @@ def add_header(response):
 from security_hardening import (
     SCOPE_CONTROL,
     SCOPE_READ,
+    SCOPE_FRIDAY,
     control_scope_denial,
     get_security_status_report,
     require_api_scope,
@@ -99,6 +125,136 @@ from security_hardening import (
 def api_v1_security_status():
     """Returns auth configuration, rate limit status, recent auth failures, and webhook verification status."""
     return jsonify(get_security_status_report())
+
+
+@app.route('/api/v1/webhooks/intelx-signal', methods=['POST'])
+@require_api_scope(SCOPE_FRIDAY)
+def receive_intelx_signal():
+    """Durably accept an IntelX notice for advisory review; never place an order."""
+    from atomic_io import StateFileError
+    from intelligence.intelx_signal_inbox import (
+        IntelXSignalConflictError,
+        IntelXSignalValidationError,
+        get_intelx_signal_inbox,
+    )
+
+    if request.content_length is not None and request.content_length > 64 * 1024:
+        return jsonify({"status": "ERROR", "error": "PAYLOAD_TOO_LARGE"}), 413
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"status": "ERROR", "error": "INVALID_JSON_OBJECT"}), 400
+    try:
+        outcome, event = get_intelx_signal_inbox().add(body)
+    except IntelXSignalConflictError as exc:
+        return jsonify({"status": "ERROR", "error": "RUN_ID_CONFLICT", "message": str(exc)}), 409
+    except IntelXSignalValidationError as exc:
+        return jsonify({"status": "ERROR", "error": "INVALID_INTELX_NOTICE", "message": str(exc)}), 400
+    except StateFileError:
+        logger.exception("[INTELX_INBOX] Durable inbox unavailable; notice was not accepted")
+        return jsonify({"status": "ERROR", "error": "INTELX_INBOX_UNAVAILABLE"}), 503
+    status_code = 200 if outcome == "duplicate" else 202
+    return jsonify({
+        "status": "already_received" if outcome == "duplicate" else "accepted",
+        "run_id": event["run_id"],
+        "evidence_status": event["evidence_status"],
+        "trade_authorized": False,
+        "execution_status": "advisory_only",
+    }), status_code
+
+
+@app.route('/api/v1/intelx/signals', methods=['GET'])
+@require_api_scope(SCOPE_READ)
+def list_intelx_signals():
+    """List durable IntelX notices for Stratex's advisory surfaces."""
+    from atomic_io import StateFileError
+    from intelligence.intelx_signal_inbox import get_intelx_signal_inbox
+
+    try:
+        events = get_intelx_signal_inbox().latest(
+            safe_int_param("limit", default=20, min_val=1, max_val=200)
+        )
+    except StateFileError:
+        logger.exception("[INTELX_INBOX] Durable inbox unreadable")
+        return jsonify({"status": "ERROR", "error": "INTELX_INBOX_UNAVAILABLE"}), 503
+    return jsonify({"status": "OK", "count": len(events), "signals": events})
+
+
+@app.route('/api/v1/public/intelx/headlines', methods=['GET'])
+def list_public_intelx_headlines():
+    """Expose only public headline facts to the unauthenticated Stratex desk."""
+    from atomic_io import StateFileError
+    from intelligence.intelx_signal_inbox import get_intelx_signal_inbox
+
+    limit = safe_int_param("limit", default=20, min_val=1, max_val=50)
+    try:
+        events = get_intelx_signal_inbox().latest(200)
+    except StateFileError:
+        logger.exception("[INTELX_INBOX] Public headline view unavailable")
+        return jsonify({"status": "ERROR", "error": "INTELX_INBOX_UNAVAILABLE"}), 503
+
+    headlines = []
+    for event in events:
+        if event.get("evidence_status") != "unverified_headline":
+            continue
+        headline = event.get("headline")
+        if not isinstance(headline, dict):
+            continue
+        impact = headline.get("impact")
+        if not isinstance(impact, dict):
+            impact = {}
+        headlines.append({
+            "headline": {
+                "source_name": headline.get("source_name", ""),
+                "title": headline.get("title", ""),
+                "published_at": headline.get("published_at", ""),
+                "impact": {
+                    "score": impact.get("score"),
+                    "tier": impact.get("tier", ""),
+                    "assets": impact.get("assets", []),
+                    "direction": impact.get("direction", ""),
+                },
+            },
+            "evidence_status": "unverified_headline",
+            "trade_authorized": False,
+            "execution_status": "advisory_only",
+        })
+        if len(headlines) >= limit:
+            break
+    return jsonify({"status": "OK", "count": len(headlines), "headlines": headlines})
+
+
+@app.route('/telegram-webhook', methods=['POST'])
+def telegram_webhook():
+    """Inbound Telegram updates in webhook mode (TASK-STRATEX-TGWEBHOOK).
+
+    When TELEGRAM_WEBHOOK_URL is configured the daemon registers this
+    endpoint (https://<public>/stratex/telegram-webhook) with Telegram
+    instead of long polling; Telegram then pushes each update exactly once
+    and rejects getUpdates for this token — the off-cloud poller that has
+    been stealing the owner's commands is locked out at the Telegram API
+    level. The X-Telegram-Bot-Api-Secret-Token header is verified when a
+    secret is configured; unauthenticated or malformed POSTs get 403/400.
+    Telegram requires a fast 200 response, so dispatch is asynchronous.
+    """
+    secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token')
+    try:
+        update = request.get_json(force=False, silent=True)
+    except Exception:
+        update = None
+    if not isinstance(update, dict):
+        return jsonify({"ok": False, "error": "invalid JSON body"}), 400
+    try:
+        from notifications.telegram_bot import get_telegram_bot
+        bot = get_telegram_bot()
+        accepted = bot.process_webhook_update(update, secret_header=secret)
+    except Exception as exc:
+        logger.exception("[TELEGRAM_WEBHOOK] dispatch failed")
+        accepted = False
+    # Always answer quickly; Telegram retries on non-2xx which we only use
+    # for hard rejections (auth), not for transient dispatch issues.
+    if not accepted and secret is not None:
+        return jsonify({"ok": False, "error": "rejected"}), 403
+    return jsonify({"ok": True}), 200
 
 
 @app.route('/api/agents', methods=['GET'])
@@ -988,91 +1144,147 @@ def get_candles():
             "error": str(e)
         }), 503
 
-def _daemon_engine_snapshot(max_age_seconds: int = 180):
-    """Observed state of the autonomous trading daemon, if it is alive.
+def _pid_alive(pid):
+    """Best-effort liveness check for a recorded pid (no signal side effects)."""
+    if not pid:
+        return False
+    try:
+        if os.name == 'nt':
+            import ctypes
+            PROCESS_QUERY_INFORMATION = 0x0400
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
 
-    In FUTURES mode the component that evaluates and executes trades is the
-    Stratex daemon, a separate process from this API. It rewrites its portfolio
-    state atomically every cycle, so the freshness of that file is direct
-    evidence of an engine that is working. The API-side heartbeat describes a
-    different process, and reading it alone made a daemon that was actively
-    managing 15 positions report ``engine: offline`` and ``/ready`` 503.
+
+def _multi_venue_daemon_snapshot(max_age_seconds: int = 600):
+    """Observed state of the deployed multi-venue Stratex daemon, if alive.
+
+    Stratex-Daemon.service (autonomy/run_daemon.py) is the component that
+    actually evaluates strategies and executes in FUTURES mode: Binance
+    Futures demo (Pepperstone pending-approval). It rewrites state/daemon_heartbeat.json
+    every scan cycle, so a fresh heartbeat with status RUNNING and a live pid
+    is direct evidence of a working engine (TASK-REL-003).
+
+    The legacy snapshot that read state/cloud_portfolio_state.json has
+    been deleted: that file is written only by the retired MT5 cTrader
+    engine and froze on 2026-11-08 (balance 10792.8, zero positions), so
+    as a fallback it resurrected a dead engine's figures as the live
+    book. This daemon heartbeat is now the only engine witness.
+
+    The 600s threshold is generous on purpose: a scan cycle is
+    candle-fetch bound across every symbol/timeframe, and the pid check
+    means a daemon killed moments ago is not resurrected by a
+    merely-recent file.
+
+    The heartbeat read + gate live in daemon_book (shared with the
+    supervision composition); this function shapes its payload for the
+    health response.
     """
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(os.getcwd(), "state", "cloud_portfolio_state.json"),
-        os.path.join(here, "state", "cloud_portfolio_state.json"),
-    ]
-    for path in candidates:
-        if not os.path.exists(path):
-            continue
-        try:
-            age = time.time() - os.path.getmtime(path)
-            if age > max_age_seconds:
-                continue
-            with open(path, "r", encoding="utf-8") as fh:
-                state = json.load(fh)
-        except Exception:
-            continue
-        positions = state.get("positions") or {}
-        if isinstance(positions, dict):
-            open_positions = len(positions)
-            unrealized = 0.0
-            for pos in positions.values():
-                try:
-                    unrealized += float(pos.get("unrealized_pnl") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-        else:
-            open_positions = len(positions)
-            unrealized = 0.0
-        return {
-            "engine_source": "autonomous_daemon",
-            "daemon_state_age_seconds": round(age, 1),
-            "daemon_balance": state.get("balance"),
-            "daemon_updated_at": state.get("updated_at"),
-            "open_positions": open_positions,
-            "unrealized_pnl": round(unrealized, 2),
-            "environment": "ctrader_demo",
-        }
-    return None
+    result = daemon_book.read_daemon_heartbeat(max_age_seconds)
+    if result is None:
+        return None
+    hb, age = result
+    unrealized = hb.get("unrealized_pnl")
+    try:
+        unrealized = round(float(unrealized), 2)
+    except (TypeError, ValueError):
+        unrealized = None
+    # TASK-REL-071: surface the daemon evaluation age (seconds since the
+    # last scan-cycle evaluation) next to its timestamp, so staleness is
+    # visible without parsing ISO strings. None when the heartbeat carries
+    # no evaluation stamp.
+    eval_epoch = daemon_book._parse_iso_epoch(hb.get("last_strategy_evaluation"))
+    eval_age = round(time.time() - eval_epoch, 1) if eval_epoch is not None else None
+    return {
+        "engine_source": "multi_venue_daemon",
+        "daemon_state_age_seconds": round(age, 1),
+        "daemon_balance": hb.get("total_balance"),
+        "daemon_updated_at": hb.get("timestamp"),
+        "open_positions": hb.get("open_positions"),
+        "unrealized_pnl": unrealized,
+        "environment": "binance_futures_demo",
+        "daemon_last_evaluation": hb.get("last_strategy_evaluation"),
+        "daemon_last_evaluation_age_sec": eval_age,
+        "daemon_scan_count": hb.get("scan_count"),
+    }
+
+
+def _daemon_capability_warnings(snapshot):
+    """Honest venue labelling for whichever daemon snapshot spoke."""
+    if not snapshot:
+        return []
+    if snapshot.get("engine_source") == "multi_venue_daemon":
+        return [
+            "DEMO_ENVIRONMENT: execution venue is Binance Futures demo; "
+            "Pepperstone pending-approval"
+        ]
+    return ["DEMO_ENVIRONMENT: execution venue is ctrader demo"]
 
 
 def get_engine_health_data():
     """Reads engine heartbeat and verifies live process state."""
-    env_hb = os.getenv("TESTNET_HEARTBEAT_FILE")
+    # TASK-REL-071: the retired testnet engine's heartbeat
+    # (testnet_heartbeat.json, frozen 2026-11-14, status STOPPED) is no
+    # longer read here. The multi-venue daemon's state/daemon_heartbeat.json
+    # is the only engine heartbeat: an explicit STRATEX_HEARTBEAT_FILE
+    # override wins, then the daemon_heartbeat candidates (same convention
+    # as daemon_book.read_daemon_heartbeat), then the generic heartbeat.json
+    # fallback. The default for a missing file is the first daemon
+    # candidate, so the reason below names the file that is actually absent.
+    daemon_candidates = daemon_book.daemon_heartbeat_candidates()
+    env_hb = os.getenv("STRATEX_HEARTBEAT_FILE")
     if env_hb:
         hb_file = env_hb
-    elif os.path.exists("testnet_heartbeat.json"):
-        hb_file = "testnet_heartbeat.json"
-    elif os.path.exists("heartbeat.json"):
-        hb_file = "heartbeat.json"
     else:
-        hb_file = "testnet_heartbeat.json"
-        
-    if not os.path.exists(hb_file):
-        return {
-            "engine_status": "OFFLINE",
-            "healthy": False,
-            "worker_alive": False,
-            "heartbeat_age_seconds": None,
-            "reason": "HEARTBEAT_FILE_MISSING",
-            "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
-        }
-        
+        hb_file = next((c for c in daemon_candidates if os.path.exists(c)), None)
+        if hb_file is None and os.path.exists("heartbeat.json"):
+            hb_file = "heartbeat.json"
+        if hb_file is None:
+            hb_file = daemon_candidates[0]
+
+    # A missing daemon heartbeat is not the whole story: in FUTURES mode the
+    # multi-venue daemon (consulted below) may be the live engine. Fall
+    # through with an empty heartbeat so the daemon snapshot still gets its
+    # say instead of declaring OFFLINE from one absent file.
+    hb_missing = not os.path.exists(hb_file)
+
     try:
-        with open(hb_file, "r") as f:
-            hb = json.load(f)
-            
+        if hb_missing:
+            hb = {}
+        else:
+            with open(hb_file, "r") as f:
+                hb = json.load(f)
+
         hb_ts_str = hb.get("timestamp", "")
         now = datetime.datetime.utcnow()
+        # TASK-REL-071: judge freshness by the WORSE of the content
+        # timestamp and the file mtime. The daemon pulse rewrites the file
+        # every 15s, so the two agree while the daemon lives; a file whose
+        # content claims fresh but whose mtime is old is stale evidence.
+        try:
+            file_age = time.time() - os.path.getmtime(hb_file)
+        except OSError:
+            file_age = 999.0
         if hb_ts_str:
             hb_dt = datetime.datetime.fromisoformat(hb_ts_str.replace("Z", "+00:00")).replace(tzinfo=None)
-            age = (now - hb_dt).total_seconds()
+            age = max((now - hb_dt).total_seconds(), file_age)
         else:
-            age = 999.0
+            age = file_age
             
-        worker_alive = hb.get("worker_alive", False) and hb.get("status") == "RUNNING"
+        # TASK-REL-071: the daemon heartbeat carries no worker_alive key —
+        # its status == "RUNNING" is the alive signal. An explicit
+        # worker_alive key (legacy-format fixtures) still wins.
+        if "worker_alive" in hb:
+            worker_alive = bool(hb.get("worker_alive")) and hb.get("status") == "RUNNING"
+        else:
+            worker_alive = hb.get("status") == "RUNNING"
         pid = hb.get("pid")
         pid_alive = False
         if pid:
@@ -1121,6 +1333,10 @@ def get_engine_health_data():
                 "NO_EXECUTABLE_STRATEGY: governance gate loaded zero validated strategies"
             )
         last_eval = hb.get("last_strategy_evaluation")
+        # TASK-REL-071: hoisted so the age is surfaced in the return dict
+        # below. None when there is no evaluation stamp, or the stamp is
+        # unreadable — never 0.0, which would claim "just evaluated".
+        eval_age = None
         if not last_eval:
             capability_reasons.append("NO_STRATEGY_EVALUATION: engine has never evaluated a strategy")
         else:
@@ -1128,10 +1344,10 @@ def get_engine_health_data():
                 eval_dt = datetime.datetime.fromisoformat(str(last_eval).replace("Z", "+00:00")).replace(tzinfo=None)
                 eval_age = (now - eval_dt).total_seconds()
             except Exception:
-                eval_age = 0.0
+                eval_age = None
                 capability_reasons.append("UNREADABLE_EVALUATION_TIMESTAMP")
             # 15m is generous for any timeframe the engine actually loads.
-            if eval_age > 900:
+            if eval_age is not None and eval_age > 900:
                 capability_reasons.append(
                     f"STALE_STRATEGY_EVALUATION: last evaluation {int(eval_age)}s ago (>900s)"
                 )
@@ -1143,7 +1359,9 @@ def get_engine_health_data():
         # that earns is the only one that always reports "not ready".
         _daemon_snapshot = None
         if not trading_capable and getattr(config, "TRADING_MODE", "").upper() == "FUTURES":
-            _daemon_snapshot = _daemon_engine_snapshot()
+            # The deployed multi-venue daemon is the only witness; the
+            # legacy MT5 cloud-state snapshot reader has been deleted.
+            _daemon_snapshot = _multi_venue_daemon_snapshot()
             if _daemon_snapshot:
                 is_healthy = True
                 engine_status = "ONLINE"
@@ -1155,19 +1373,23 @@ def get_engine_health_data():
             "healthy": is_healthy,
             "trading_capable": trading_capable,
             "capability_reasons": capability_reasons,
-            "capability_warnings": (
-                ["DEMO_ENVIRONMENT: execution venue is ctrader demo"]
-                if _daemon_snapshot
-                else []
-            ),
+            "capability_warnings": _daemon_capability_warnings(_daemon_snapshot),
+            **({"reason": "HEARTBEAT_FILE_MISSING"} if hb_missing and not _daemon_snapshot else {}),
             **(_daemon_snapshot or {}),
             "worker_alive": worker_alive,
             "heartbeat_age_seconds": round(age, 2),
             **_paper,
             "pid": pid or _paper.get("pid"),
             "pid_alive": pid_alive or paper_alive,
-            "binance_connected": hb.get("binance_connected", True),
-            "websocket_connected": hb.get("websocket_connected", True),
+            # TASK-REL-067: no default True. A heartbeat that omits a flag
+            # leaves it unknown (None); the capability report says so
+            # instead of claiming connectivity it never observed.
+            "binance_connected": hb.get("binance_connected"),
+            "websocket_connected": hb.get("websocket_connected"),
+            # TASK-P10-01: the multi-venue engine has no websocket; its
+            # market data arrives over Binance REST. Pass the transport
+            # through so the capability report can tell the two apart.
+            "market_data_transport": hb.get("market_data_transport"),
             "active_strategy": hb.get("strategy", "none"),
             "strategies": hb.get("strategies", []),
             "timeframes": hb.get("timeframes", []),
@@ -1176,6 +1398,7 @@ def get_engine_health_data():
             "last_market_update": hb.get("last_market_update") or _paper.get("started_at"),
             "last_candle_close": hb.get("last_candle_close"),
             "last_strategy_evaluation": hb.get("last_strategy_evaluation"),
+            "last_strategy_evaluation_age_sec": round(eval_age, 1) if eval_age is not None else None,
             "service_start_time": hb.get("service_start_time") or _paper.get("started_at"),
             "timestamp": hb_ts_str or (datetime.datetime.utcnow().isoformat() + "Z")
         }
@@ -1198,11 +1421,219 @@ def get_engine_health_data():
             "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
         }
 
+def _conn_state(value):
+    """Render a market-data flag honestly (TASK-REL-067).
+
+    True -> OK, False -> ERROR, None (the heartbeat omitted it) -> UNKNOWN.
+    An omitted flag is unknown, never silently OK and never an error.
+    """
+    if value is True:
+        return "OK"
+    if value is None:
+        return "UNKNOWN"
+    return "ERROR"
+
+
+def _probe_stratex_database():
+    """Live Oracle probe for the /health database dependency (REL-004 §2.2).
+
+    Verbatim the probe /ready already performs: backend from the configured
+    URL, status "connected" only after a real SELECT 1 FROM DUAL. Returns
+    (db_backend, db_status); never raises and never includes a secret —
+    only the backend name and the connected/unavailable verdict.
+    """
+    db_backend = "unconfigured"
+    db_status = "unavailable"
+    try:
+        import config as cfg
+        import os as _os
+        db_url = (
+            _os.getenv("STRATEX_DATABASE_URL")
+            or _os.getenv("DATABASE_URL")
+            or getattr(cfg, "DATABASE_URL", "")
+            or getattr(cfg, "DB_URL", "")
+        )
+        if db_url and isinstance(db_url, str):
+            if db_url.lower().startswith(("oracle", "oracledb")):
+                db_backend = "oracle"
+
+                from sqlalchemy import create_engine, text
+                from sqlalchemy.pool import NullPool
+
+                probe_url = db_url
+                if probe_url.startswith("oracle+oracledb_async://"):
+                    probe_url = "oracle+oracledb://" + probe_url[len("oracle+oracledb_async://"):]
+                engine = create_engine(probe_url, poolclass=NullPool, pool_pre_ping=True)
+                try:
+                    with engine.connect() as conn:
+                        conn.execute(text("SELECT 1 FROM DUAL"))
+                    db_status = "connected"
+                finally:
+                    engine.dispose()
+    except Exception:
+        db_status = "unavailable"
+    return db_backend, db_status
+
+
+def _stratex_capability_report(engine_data, now_iso):
+    """Derive the REL-004 §2.2 capability report for Stratex (TASK-REL-067).
+
+    Every capability is a fresh observed fact, never configuration alone:
+    trading_engine from heartbeat freshness + worker/PID liveness (the
+    `healthy` verdict already folds in the PAPER-mode and FUTURES-daemon
+    alternate witnesses); trading_capable from engine health + executable
+    strategies + evaluation freshness + panic/kill-switch state;
+    market_data from the heartbeat's connectivity flags (unknown when the
+    heartbeat omits them — never defaulted True); a heartbeat that reports
+    transport "rest" counts as connected when binance answered, because
+    the multi-venue engine has no websocket (TASK-P10-01); database from a live
+    Oracle SELECT 1. Returns (capabilities, dependencies, derived_status,
+    db_backend, db_status). No secret or raw exception text is ever placed
+    in a detail: reason codes are stable uppercase strings.
+    """
+    checked_at = now_iso
+
+    def _entry(state, evidence, detail=None):
+        entry = {"state": state, "evidence": evidence, "checked_at": checked_at}
+        if detail:
+            entry["detail"] = detail
+        return entry
+
+    healthy = bool(engine_data.get("healthy", False))
+    heartbeat_age = engine_data.get("heartbeat_age_seconds")
+    pid_alive = bool(engine_data.get("pid_alive", False))
+    if healthy:
+        if engine_data.get("engine_source") == "multi_venue_daemon":
+            engine_evidence = "multi-venue daemon heartbeat fresh, pid alive"
+        elif heartbeat_age is not None and pid_alive:
+            engine_evidence = f"heartbeat age {heartbeat_age}s, pid alive"
+        elif heartbeat_age is not None:
+            engine_evidence = f"heartbeat age {heartbeat_age}s"
+        else:
+            engine_evidence = "engine healthy"
+        engine_entry = _entry("ok", engine_evidence)
+    else:
+        reason = engine_data.get("reason") or ""
+        if reason == "HEARTBEAT_FILE_MISSING":
+            engine_detail = "HEARTBEAT_FILE_MISSING"
+        elif isinstance(reason, str) and reason.startswith("READ_ERROR"):
+            # The stored reason carries raw exception text; never surface it.
+            engine_detail = "ENGINE_PROBE_FAILED"
+        else:
+            engine_detail = "ENGINE_OFFLINE"
+        age_txt = (
+            f"heartbeat age {heartbeat_age}s"
+            if heartbeat_age is not None
+            else "no heartbeat"
+        )
+        engine_entry = _entry(
+            "unavailable",
+            f"engine {str(engine_data.get('engine_status', 'OFFLINE')).lower()}, {age_txt}",
+            engine_detail,
+        )
+
+    try:
+        from panic_state import is_kill_switch_locked, is_panic_active
+        panic = is_panic_active()
+        locked = is_kill_switch_locked()
+    except Exception:
+        panic = False
+        locked = False
+    reasons = list(engine_data.get("capability_reasons") or [])
+    trading_capable = bool(engine_data.get("trading_capable", False))
+    if panic:
+        trading_capable = False
+        reasons.append("PANIC_ACTIVE: panic kill switch is active")
+    elif locked:
+        trading_capable = False
+        reasons.append("KILL_SWITCH_LOCKED: kill switch is locked")
+    if trading_capable:
+        capable_entry = _entry(
+            "ok",
+            "engine healthy, executable strategies loaded, evaluation fresh",
+        )
+    else:
+        if reasons:
+            capable_detail = str(reasons[0]).split(":")[0].strip() or "TRADING_NOT_CAPABLE"
+        elif not healthy:
+            capable_detail = engine_entry.get("detail") or "ENGINE_OFFLINE"
+        else:
+            capable_detail = "TRADING_NOT_CAPABLE"
+        capable_entry = _entry(
+            "unavailable",
+            "; ".join(str(r) for r in reasons) if reasons else "engine cannot trade",
+            capable_detail,
+        )
+
+    binance = engine_data.get("binance_connected")
+    websocket = engine_data.get("websocket_connected")
+    transport = engine_data.get("market_data_transport")
+    if binance is True and websocket is True:
+        market_entry = _entry("ok", "binance connected, websocket connected")
+    elif (
+        binance is True
+        and websocket is not False
+        and (websocket is True or transport == "rest")
+    ):
+        # TASK-P10-01: the multi-venue engine has no websocket — its
+        # market data arrives over Binance REST. A binance flag observed
+        # True with the heartbeat's transport "rest" is a connected
+        # market-data feed; the missing websocket flag is not a failure.
+        market_entry = _entry(
+            "ok", "binance connected over REST, no websocket in use"
+        )
+    elif binance is None or (websocket is None and transport != "rest"):
+        market_entry = _entry(
+            "unknown",
+            "heartbeat omits market-data flags",
+            "MARKET_DATA_NOT_REPORTED",
+        )
+    else:
+        market_entry = _entry(
+            "unavailable",
+            f"binance_connected={binance}, websocket_connected={websocket}",
+            "MARKET_DATA_DISCONNECTED",
+        )
+
+    db_backend, db_status = _probe_stratex_database()
+    if db_status == "connected":
+        db_entry = _entry("ok", "Oracle SELECT 1 FROM DUAL succeeded")
+    elif db_backend == "unconfigured":
+        db_entry = _entry(
+            "unavailable",
+            "no database URL configured",
+            "DATABASE_UNCONFIGURED",
+        )
+    else:
+        db_entry = _entry(
+            "unavailable",
+            f"database {db_status} (backend {db_backend})",
+            "DATABASE_UNREACHABLE",
+        )
+
+    capabilities = {
+        "trading_engine": engine_entry,
+        "trading_capable": capable_entry,
+        "market_data": market_entry,
+    }
+    dependencies = {"database": db_entry}
+    required_ok = all(
+        entry["state"] == "ok"
+        for entry in (engine_entry, capable_entry, market_entry, db_entry)
+    )
+    return capabilities, dependencies, ("ok" if required_ok else "degraded"), db_backend, db_status
+
+
 def _health_payload(evidence_class):
     engine_data = get_engine_health_data()
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    # TASK-REL-067: status is derived from the capability report, never
+    # constant. All pre-existing fields are kept byte-for-byte in meaning.
+    capabilities, dependencies, derived_status, db_backend, db_status = (
+        _stratex_capability_report(engine_data, now_iso)
+    )
     return {
-        "status": "ok",
+        "status": derived_status,
         "service": "stratex",
         "version": getattr(config, "VERSION", "2.2.0"),
         "dashboard": "online",
@@ -1217,9 +1648,15 @@ def _health_payload(evidence_class):
         "engine_source": engine_data.get("engine_source"),
         "open_positions": engine_data.get("open_positions"),
         "daemon_balance": engine_data.get("daemon_balance"),
+        "daemon_last_evaluation": engine_data.get("daemon_last_evaluation"),
+        "daemon_last_evaluation_age_sec": engine_data.get("daemon_last_evaluation_age_sec"),
         "unrealized_pnl": engine_data.get("unrealized_pnl"),
         "environment": engine_data.get("environment"),
         "mode": getattr(config, "TRADING_MODE", "TESTNET"),
+        "capabilities": capabilities,
+        "dependencies": dependencies,
+        "database": db_status,
+        "database_backend": db_backend,
         "evidence_class": evidence_class,
         "observed_at": now_iso,
         "timestamp": now_iso,
@@ -1229,8 +1666,14 @@ def _health_payload(evidence_class):
 @app.route('/health')
 @app.route('/api/health')
 def health_liveness():
-    """Render liveness: confirms this HTTP process answered, not engine readiness."""
-    return jsonify(_health_payload("process_liveness")), 200
+    """Capability report (REL-004 §2.2, TASK-REL-067): what Stratex can do now.
+
+    HTTP follows the derived status: 200 iff ok, else 503. A 503 means
+    "degraded", not "dead" — the process is answering. Routing and
+    liveness gates must use /ready, not /health.
+    """
+    payload = _health_payload("capability_report")
+    return jsonify(payload), 200 if payload["status"] == "ok" else 503
 
 
 def _json_safe(obj):
@@ -1269,41 +1712,14 @@ def health_readiness():
 
         payload["panic_active"] = panic
         payload["kill_switch_locked"] = locked
-        # Database backend and connectivity from the configured store. The URL is read
-        # from the process environment because config exposes operational constants only.
-        # Oracle Autonomous Database is the only supported production backend.
-        db_backend = "unconfigured"
-        db_status = "unavailable"
-        try:
-            import config as cfg
-            import os as _os
-            db_url = (
-                _os.getenv("STRATEX_DATABASE_URL")
-                or _os.getenv("DATABASE_URL")
-                or getattr(cfg, "DATABASE_URL", "")
-                or getattr(cfg, "DB_URL", "")
-            )
-            if db_url and isinstance(db_url, str):
-                if db_url.lower().startswith(("oracle", "oracledb")):
-                    db_backend = "oracle"
-
-                    from sqlalchemy import create_engine, text
-                    from sqlalchemy.pool import NullPool
-
-                    probe_url = db_url
-                    if probe_url.startswith("oracle+oracledb_async://"):
-                        probe_url = "oracle+oracledb://" + probe_url[len("oracle+oracledb_async://"):]
-                    engine = create_engine(probe_url, poolclass=NullPool, pool_pre_ping=True)
-                    try:
-                        with engine.connect() as conn:
-                            conn.execute(text("SELECT 1 FROM DUAL"))
-                        db_status = "connected"
-                    finally:
-                        engine.dispose()
-        except Exception:
-            db_status = "unavailable"
-        payload["database"] = db_status
-        payload["database_backend"] = db_backend
+        # Database backend and connectivity come from the same live probe
+        # _health_payload already ran (REL-004 §2.5: /ready consumes the
+        # capability checks instead of re-probing). The values are identical
+        # to the inline probe that used to run here; the ready gate below,
+        # the production gate, the payload fields and the HTTP codes are
+        # unchanged.
+        db_backend = payload.get("database_backend", "unconfigured")
+        db_status = payload.get("database", "unavailable")
 
         ready = (
             payload["engine_healthy"]
@@ -1681,103 +2097,50 @@ def get_status():
                 if fees == 0.0:
                     fees = float(loaded_port.get("fees", loaded_port.get("cumulative_fees", 0.0)))
                 
-                # Compute unrealized PnL across active positions
-                for pos_sym, pos in loaded_port.get("positions", {}).items():
-                    if not isinstance(pos, dict): continue
-                    if pos.get('status', 'OPEN') != "OPEN": continue
-                    try:
-                        sym = pos.get("symbol", pos_sym if "USDT" in pos_sym else "BTCUSDT")
-                        entry_price = float(pos.get("entry_price", 0.0))
-                        quantity = float(pos.get("quantity", 0.0))
-                        direction = pos.get("direction", pos.get("side", "BUY"))
-                        
-                        current_price = entry_price
-                        try:
-                            df = fetch_candles(sym, "1m", 1)
-                            if not df.empty:
-                                current_price = float(df['close'].iloc[-1])
-                        except Exception:
-                            pass
-                            
-                        u_pnl = 0.0
-                        if current_price > 0 and entry_price > 0 and quantity > 0:
-                            used_margin += entry_price * quantity
-                            if direction in ["LONG", "BUY"]:
-                                u_pnl = (current_price - entry_price) * quantity
-                            else:
-                                u_pnl = (entry_price - current_price) * quantity
-                        
-                        unrealized_pnl += u_pnl
-                        
-                        # Timestamp resolution
-                        pos_ts = pos.get("entry_timestamp") or pos.get("timestamp")
-                        if not pos_ts and pos.get("open_time"):
-                            try:
-                                pos_ts = datetime.datetime.fromtimestamp(float(pos["open_time"]), datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-                            except Exception:
-                                pos_ts = datetime.datetime.utcnow().isoformat() + "Z"
-                                
-                        open_pos_list.append({
-                            "symbol": sym,
-                            "side": direction,
-                            "entry_price": entry_price,
-                            "current_price": current_price,
-                            "quantity": quantity,
-                            "unrealized_pnl": u_pnl,
-                            "sl": pos.get("sl_price", pos.get("sl", 0.0)),
-                            "tp": pos.get("tp_price", pos.get("tp", 0.0)),
-                            "strategy": pos.get("strategy", "SUPERTREND"),
-                            "timestamp": pos_ts or (datetime.datetime.utcnow().isoformat() + "Z")
-                        })
-                    except Exception as pos_err:
-                        logger.error(f"Error calculating open pos PnL: {pos_err}")
-                
-                open_positions = sum(1 for p in loaded_port.get("positions", {}).values() if isinstance(p, dict) and p.get("status") == "OPEN")
                 if loaded_port.get("max_drawdown"):
                     mdd = max(mdd, float(loaded_port.get("max_drawdown", 0.0)) * 100)
             except Exception as e:
                 logger.error(f"Failed to process portfolio file {port_file}: {e}")
 
-    # For FUTURES mode, populate live open positions directly from Binance Futures account if portfolio file is empty
-    if getattr(config, "TRADING_MODE", "TESTNET").upper() == "FUTURES" and account_holdings.get("holdings"):
-        fut_positions = [h for h in account_holdings["holdings"] if h.get("is_bot_trade") and h.get("total_quantity", 0) > 0]
-        if fut_positions:
-            open_positions = len(fut_positions)
-            open_pos_list = []
-            
-            # Retrieve active SL / TP metadata from portfolio if available
-            port_positions = port.get("positions", {}) if (isinstance(port, dict) if 'port' in locals() else False) else {}
-            
-            for fp in fut_positions:
-                sym = fp.get("symbol")
-                pos_meta = port_positions.get(sym, {}) if isinstance(port_positions.get(sym), dict) else {}
-                sl_val = float(pos_meta.get("sl", pos_meta.get("sl_price", 0.0)))
-                tp_val = float(pos_meta.get("tp", pos_meta.get("tp_price", 0.0)))
-                
-                # If SL/TP not in portfolio file, estimate from entry_price and recent 1m ATR as fallback
-                entry_p = float(fp.get("entry_price", 0.0))
-                mark_p = float(fp.get("price", 0.0)) or entry_p
-                if (sl_val == 0.0 or tp_val == 0.0) and entry_p > 0:
-                    side_val = fp.get("side", "LONG")
-                    if side_val in ["LONG", "BUY"]:
-                        if sl_val == 0.0: sl_val = round(entry_p * 0.985, 4)
-                        if tp_val == 0.0: tp_val = round(entry_p * 1.030, 4)
-                    else:
-                        if sl_val == 0.0: sl_val = round(entry_p * 1.015, 4)
-                        if tp_val == 0.0: tp_val = round(entry_p * 0.970, 4)
-
-                open_pos_list.append({
-                    "symbol": sym,
-                    "side": fp.get("side", "LONG"),
-                    "entry_price": entry_p,
-                    "current_price": mark_p,
-                    "quantity": fp.get("total_quantity", 0.0),
-                    "unrealized_pnl": fp.get("unrealized_pnl", 0.0),
-                    "sl": sl_val,
-                    "tp": tp_val,
-                    "strategy": pos_meta.get("strategy", "SUPERTREND"),
-                    "timestamp": pos_meta.get("timestamp", fp.get("timestamp", datetime.datetime.utcnow().isoformat() + "Z"))
-                })
+    # Positions leg: the live book comes from the multi-venue daemon —
+    # the headline count and unrealized from daemon_heartbeat.json, the
+    # rows from forward_scorecard.json (daemon_book). The retired MT5
+    # portfolio file and the dashboard's own venue queries no longer
+    # source positions here: the file froze on 2026-11-08 with an empty
+    # book, and marking scorecard rows from live candles would invent
+    # per-row PnL the scorecard does not carry. Rows therefore omit
+    # unrealized_pnl / stop_loss / take_profit (absent values render
+    # blank). The cash/equity legs above are unchanged.
+    _book = daemon_book.live_book()
+    _hb = _book["heartbeat"]
+    if _hb is not None:
+        try:
+            open_positions = int(_hb.get("open_positions") or 0)
+        except (TypeError, ValueError):
+            open_positions = 0
+        try:
+            unrealized_pnl = float(_hb.get("unrealized_pnl") or 0.0)
+        except (TypeError, ValueError):
+            unrealized_pnl = 0.0
+    else:
+        open_positions = 0
+        alerts.append(
+            "POSITIONS_SOURCE_UNAVAILABLE: daemon heartbeat stale or "
+            "missing; position count and unrealized are not live"
+        )
+    open_pos_list = [
+        {
+            "position_id": row["position_id"],
+            "venue": row["venue"],
+            "symbol": row["symbol"],
+            "side": row["side"],
+            "entry_price": row["entry_price"],
+            "quantity": row["quantity"],
+            "strategy": row["strategy"],
+            "timestamp": row["opened_at"],
+        }
+        for row in _book["rows"]
+    ]
 
     today_utc_str = datetime.datetime.utcnow().date().isoformat()
     today_realized_pnl = 0.0
@@ -1826,10 +2189,11 @@ def get_status():
             current_eq_val = today_equities[-1]
             mdd = max(0.0, ((equity_high - current_eq_val) / equity_high) * 100)
 
-    # Sum current PnL across all active open positions and compute active position notional value
+    # Active position notional on the entry-price basis (the scorecard
+    # carries no marks). The headline unrealized comes from the daemon
+    # heartbeat above and is never re-summed from the served rows.
     if open_pos_list:
-        unrealized_pnl = sum(float(p.get("unrealized_pnl", 0.0)) for p in open_pos_list)
-        total_open_notional = sum(float(p.get("quantity", 0.0)) * float(p.get("current_price", p.get("entry_price", 0.0))) for p in open_pos_list)
+        total_open_notional = sum(float(p.get("quantity", 0.0)) * float(p.get("entry_price", 0.0)) for p in open_pos_list)
         if getattr(config, "TRADING_MODE", "TESTNET").upper() == "FUTURES":
             crypto_trade_val = account_holdings.get("active_trade_holdings_value", 0.0)
         elif total_open_notional > 0:
@@ -1847,8 +2211,15 @@ def get_status():
 
     engine_data = get_engine_health_data()
     components["engine"] = "OK" if engine_data["healthy"] else "ERROR"
-    components["binance"] = "OK" if engine_data.get("binance_connected") else "ERROR"
-    components["data"] = "OK" if engine_data.get("websocket_connected") else "ERROR"
+    components["binance"] = _conn_state(engine_data.get("binance_connected"))
+    # TASK-P10-01: the multi-venue engine has no websocket; its market
+    # data arrives over Binance REST. When the heartbeat says so, the
+    # data component follows the binance flag instead of a websocket
+    # flag that can never be observed.
+    if engine_data.get("market_data_transport") == "rest":
+        components["data"] = _conn_state(engine_data.get("binance_connected"))
+    else:
+        components["data"] = _conn_state(engine_data.get("websocket_connected"))
     components["execution"] = "OK" if engine_data["healthy"] else "ERROR"
     # The strategy component must reflect whether the engine can actually
     # generate a signal. Reporting "OK" while zero validated strategies are
@@ -2048,8 +2419,52 @@ def sync_binance_futures_trades_to_ledger(force: bool = False):
     except Exception as e:
         logger.error(f"[DASHBOARD] Error in sync_binance_futures_trades_to_ledger: {e}")
 
+def _read_live_demo_fills():
+    """Read complete, broker-backed fills from the live Binance demo daemon.
+
+    The older testnet execution ledger is still maintained for recovery and
+    migration. It is not the source of truth for the current multi-venue
+    daemon, which writes its measured closes to ``state/fill_ledger.jsonl``.
+    Return ``None`` only when that file is absent; an existing but unreadable
+    ledger must not silently fall back to stale history.
+    """
+    try:
+        from measurement import fill_ledger
+
+        path = fill_ledger.fill_ledger_path()
+        if not path.is_file():
+            return None
+        rows = []
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"invalid fill-ledger JSON at line {line_number}"
+                    ) from exc
+                if not isinstance(row, dict):
+                    raise ValueError(
+                        f"invalid fill-ledger record at line {line_number}"
+                    )
+                if (
+                    row.get("record_type") == "FILL"
+                    and str(row.get("engine", "")).lower() == "daemon"
+                    and str(row.get("venue", "")).lower() == "binance_futures"
+                ):
+                    rows.append(row)
+        return rows
+    except Exception:
+        logger.error(
+            "[TELEMETRY] Live demo fill ledger unavailable", exc_info=True
+        )
+        return []
+
+
 def _get_trades_data():
-    """Parses trade ledgers, merges Binance live execution history, and deduplicates."""
+    """Return the live demo fill ledger, or legacy ledger data when absent."""
     net_pnl = 0.0
     wins = 0
     losses = 0
@@ -2058,19 +2473,33 @@ def _get_trades_data():
     positions = []
     seen_trade_keys = set()
     
-    # 1. Parse closed trades from ledger (both paper and testnet)
+    # 1. Prefer the current demo daemon's measured execution ledger. Explicit
+    # TESTNET_LEDGER_FILE overrides and the test client keep their hermetic
+    # legacy-ledger behavior.
     ledger_files = []
     custom_ledger = os.getenv("TESTNET_LEDGER_FILE")
+    trading_mode = getattr(config, "TRADING_MODE", "TESTNET").upper()
+    measured_demo_fills = None
+    if (
+        not custom_ledger
+        and not app.config.get("TESTING")
+        and trading_mode == "FUTURES"
+    ):
+        measured_demo_fills = _read_live_demo_fills()
+
     if custom_ledger:
         ledger_files.append(custom_ledger)
     else:
-        trading_mode = getattr(config, "TRADING_MODE", "TESTNET").upper()
         target_l = "testnet_trade_ledger.jsonl" if trading_mode in ["TESTNET", "FUTURES"] else "paper_trade_ledger.jsonl"
-        if os.path.exists(target_l):
+        if measured_demo_fills is None and os.path.exists(target_l):
             ledger_files.append(target_l)
 
     # Sync live trades from Binance if in Futures mode
-    if not custom_ledger and not app.config.get("TESTING"):
+    if (
+        not custom_ledger
+        and measured_demo_fills is None
+        and not app.config.get("TESTING")
+    ):
         try:
             sync_binance_futures_trades_to_ledger()
         except Exception:
@@ -2090,6 +2519,15 @@ def _get_trades_data():
             baseline_iso = getattr(config, "TESTNET_BASELINE_RESET_ISO", "2026-09-01T00:00:00Z")
 
     raw_candidates = []
+    for trade in measured_demo_fills or []:
+        trade = dict(trade)
+        trade["timestamp"] = _epoch_to_iso(trade.get("exit_time")) or ""
+        if baseline_iso and trade["timestamp"] and trade["timestamp"] < baseline_iso:
+            continue
+        trade["source"] = "BINANCE_DEMO_FILL_LEDGER"
+        trade["provenance"] = "BINANCE_EXECUTION"
+        raw_candidates.append(trade)
+
     for ledger_file in ledger_files:
         if not os.path.exists(ledger_file):
             continue
@@ -2124,7 +2562,9 @@ def _get_trades_data():
         try:
             symbol = trade.get("symbol", "")
             strategy = str(trade.get("strategy", "")).upper()
-            trade_id = str(trade.get("trade_id") or trade.get("id") or "")
+            trade_id = str(
+                trade.get("trade_id") or trade.get("id") or trade.get("order_id") or ""
+            )
             entry_oid = str(trade.get("entry_order_id", ""))
             exit_oid = str(trade.get("exit_order_id", ""))
             signal_id = str(trade.get("signal_id") or "")
@@ -2171,7 +2611,7 @@ def _get_trades_data():
                 
             entry_p = float(trade.get("entry_price", 0.0))
             exit_p = float(trade.get("exit_price", 0.0))
-            qty_val = float(trade.get("quantity", trade.get("entry_executed_quantity", 0.0)))
+            qty_val = float(trade.get("quantity", trade.get("qty", trade.get("entry_executed_quantity", 0.0))))
             gross_pnl_val = float(trade.get("gross_pnl", pnl))
             
             # Mathematical derivation fallback if entry_price is missing or 0.0
@@ -2836,6 +3276,7 @@ def api_paper_forward_status():
         and health_data.get("portfolio_file_status") == "VALID"
         and health_data.get("ledger_file_status") == "VALID"
         and health_data.get("persistence") == "OK"
+        and health_data.get("cloud_persistence_status") in ("OK", "NOT_CONFIGURED")
         and portfolio is not None
         and ledger is not None
     ):
@@ -2848,6 +3289,8 @@ def api_paper_forward_status():
         validation_reasons.append("RUNNER_HEALTH_EVIDENCE_MISSING")
     elif runner_status != "HEALTHY":
         validation_reasons.append("RUNNER_NOT_HEALTHY")
+    if health_data and health_data.get("cloud_persistence_status") not in ("OK", "NOT_CONFIGURED"):
+        validation_reasons.append("CLOUD_PERSISTENCE_UNAVAILABLE")
     if portfolio is None:
         validation_reasons.append("PAPER_PORTFOLIO_MISSING")
     if ledger is None:
@@ -2882,9 +3325,19 @@ def api_paper_forward_status():
     return jsonify({
         "status": "AVAILABLE" if available else "UNAVAILABLE",
         "runner_status": runner_status,
-        "storage_scope": "CONTAINER_LOCAL_EPHEMERAL",
-        "durability_status": "NON_DURABLE_LOCAL_FILESYSTEM",
-        "cloud_persistence_status": "NOT_CONFIGURED",
+        "storage_scope": (
+            health_data.get("storage_scope", "HOST_LOCAL_UNREPLICATED")
+            if health_data else "HOST_LOCAL_UNREPLICATED"
+        ),
+        "durability_status": (
+            "DURABLE_CLOUD_AND_HOST_LOCAL"
+            if health_data and health_data.get("cloud_persistence_status") == "OK"
+            else "NON_DURABLE_LOCAL_FILESYSTEM"
+        ),
+        "cloud_persistence_status": (
+            health_data.get("cloud_persistence_status", "NOT_CONFIGURED")
+            if health_data else "NOT_CONFIGURED"
+        ),
         "local_write_status": health_data.get("local_write_status") if health_data else "UNKNOWN",
         "artifact_statuses": {
             "health": "VALID" if health_data is not None else "MISSING_OR_INVALID",
@@ -3225,78 +3678,85 @@ def api_trade_events():
 
 @app.route('/api/positions')
 def api_positions():
-    """
-    Returns active and historical positions.
-    Supports query parameter ?status=OPEN|CLOSED|ALL.
+    """Position list for the dashboard.
+
+    OPEN rows are the multi-venue daemon's live book, projected from
+    state/forward_scorecard.json into the legacy row shape the dashboard
+    renders (side LONG->BUY / SHORT->SELL). The scorecard has no marks,
+    so rows omit unrealized_pnl / current_price / stop_loss /
+    take_profit rather than inventing them; ``data_age`` is the
+    scorecard's real age in seconds. When the scorecard is missing or
+    stale the open leg is honestly empty with
+    ``positions_source: "unavailable"`` — the retired testnet engine's
+    telemetry store and the old dashboard-side venue/portfolio fallbacks
+    no longer backfill it (they served phantom OPEN records from a
+    deleted strategy).
+
+    CLOSED rows still come from the telemetry store: it is append-only
+    history and remains the record of what the retired engine closed.
+    The store file itself is never edited.
     """
     from testnet_engine.telemetry_manager import get_telemetry_manager
+
     status_filter = (query_text("status", "OPEN", max_len=32) or "OPEN").upper()
-    telemetry = get_telemetry_manager()
-    positions = telemetry.get_positions(status=status_filter)
-    
-    # If looking for OPEN positions and telemetry store is warming up, sync from Binance Futures or testnet_portfolio.json
-    if status_filter in ["OPEN", "ALL"] and not positions:
-        try:
-            from execution import get_exchange_client
-            client = get_exchange_client()
-            if client and hasattr(client, "futures_position_information"):
-                raw_pos = client.futures_position_information()
-                for p in raw_pos:
-                    amt = float(p.get("positionAmt", 0.0))
-                    if amt != 0:
-                        sym = p.get("symbol")
-                        side = "BUY" if amt > 0 else "SELL"
-                        entry_p = float(p.get("entryPrice", 0.0))
-                        mark_p = float(p.get("markPrice", 0.0))
-                        upnl = float(p.get("unRealizedProfit", 0.0))
-                        positions.append({
-                            "position_id": sym,
-                            "trade_id": f"binance_{sym}",
-                            "symbol": sym,
-                            "strategy": "FUTURES_ACTIVE",
-                            "side": side,
-                            "entry_timestamp": datetime.datetime.utcnow().isoformat() + "Z",
-                            "entry_price": entry_p,
-                            "current_price": mark_p,
-                            "quantity": abs(amt),
-                            "unrealized_pnl": upnl,
-                            "status": "OPEN"
-                        })
-        except Exception:
-            pass
+    positions = []
+    positions_source = None
+    positions_generated_at = None
+    data_age = 0.0
 
-        if not positions:
-            port_file = os.getenv("TESTNET_PORTFOLIO_FILE", "testnet_portfolio.json")
-            if os.path.exists(port_file):
-                try:
-                    with open(port_file, "r") as f:
-                        p_data = json.load(f)
-                        for sym, p in p_data.get("positions", {}).items():
-                            if isinstance(p, dict) and p.get("status") == "OPEN":
-                                positions.append({
-                                    "position_id": sym,
-                                    "trade_id": p.get("entry_client_id", sym),
-                                    "symbol": sym,
-                                    "strategy": p.get("strategy", ""),
-                                    "side": p.get("direction", p.get("side", "BUY")),
-                                    "entry_timestamp": p.get("timestamp", ""),
-                                    "entry_price": float(p.get("entry_price", 0.0)),
-                                    "quantity": float(p.get("quantity", 0.0)),
-                                    "stop_loss": float(p.get("sl", 0.0)),
-                                    "take_profit": float(p.get("tp", 0.0)),
-                                    "status": "OPEN"
-                                })
-                except Exception:
-                    pass
+    if status_filter in ("OPEN", "ALL"):
+        scorecard = daemon_book.read_forward_scorecard()
+        if scorecard is not None:
+            positions_generated_at = scorecard["generated_at"]
+            data_age = round(float(scorecard["age_seconds"]), 1)
+        if scorecard is not None and scorecard["fresh"]:
+            positions_source = "forward_scorecard"
+            for row in daemon_book.scorecard_position_rows(scorecard["card"]):
+                side = row["side"]
+                if side == "LONG":
+                    side = "BUY"
+                elif side == "SHORT":
+                    side = "SELL"
+                positions.append(
+                    {
+                        "position_id": row["position_id"],
+                        "trade_id": f"daemon_{row['venue']}_{row['symbol']}",
+                        "symbol": row["symbol"],
+                        "strategy": row["strategy"],
+                        "side": side,
+                        "entry_timestamp": row["opened_at"],
+                        "entry_price": row["entry_price"],
+                        "quantity": row["quantity"],
+                        "status": "OPEN",
+                        "venue": row["venue"],
+                    }
+                )
+        else:
+            positions_source = "unavailable"
 
-    return jsonify({
+    if status_filter == "CLOSED":
+        telemetry = get_telemetry_manager()
+        positions = telemetry.get_positions(status="CLOSED")
+    elif status_filter == "ALL":
+        telemetry = get_telemetry_manager()
+        positions = positions + telemetry.get_positions(status="CLOSED")
+    elif status_filter != "OPEN":
+        telemetry = get_telemetry_manager()
+        positions = telemetry.get_positions(status=status_filter)
+
+    payload = {
         "status": "SUCCESS",
         "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
-        "data_age": 0.0,
+        "data_age": data_age,
         "filter": status_filter,
         "count": len(positions),
-        "positions": positions
-    })
+        "positions": positions,
+    }
+    if status_filter in ("OPEN", "ALL"):
+        payload["positions_source"] = positions_source
+        payload["positions_generated_at"] = positions_generated_at
+    return jsonify(payload)
+
 
 @app.route('/api/testnet/positions/close-all', methods=['POST'])
 @require_bot_api_key
@@ -3565,26 +4025,15 @@ def api_strategy_metrics():
         "swing": ["1h", "4h"]
     }
 
-    # Authoritative activity source: the engine heartbeat reports what the
-    # governance gate ACTUALLY loaded (VALIDATED strategies only). The config
-    # above lists every candidate; a strategy not in the heartbeat is DISABLED.
+    # TASK-REL-071: the retired testnet engine's heartbeat used to report
+    # what the governance gate ACTUALLY loaded (VALIDATED strategies only),
+    # and a strategy not in it was DISABLED. That engine is retired and its
+    # heartbeat file is frozen (2026-11-14); the live daemon heartbeat
+    # carries no strategies list, so there is no live loaded-strategies
+    # source to gate on. Until one exists, every candidate strategy shows
+    # ACTIVE here (hb_strategies None) — the same verdict the frozen file
+    # produced through its 300 s freshness check.
     hb_strategies, hb_timeframes = None, None
-    hb_file = os.getenv("TESTNET_HEARTBEAT_FILE", "testnet_heartbeat.json")
-    if os.path.exists(hb_file):
-        try:
-            with open(hb_file, "r") as f:
-                hb = json.load(f)
-            hb_fresh = False
-            try:
-                hb_ts = datetime.datetime.fromisoformat(hb.get("timestamp", "").replace("Z", "+00:00"))
-                hb_fresh = (datetime.datetime.now(datetime.timezone.utc) - hb_ts).total_seconds() < 300
-            except Exception:
-                pass
-            if hb_fresh and isinstance(hb.get("strategies"), list) and hb["strategies"]:
-                hb_strategies = [s.lower() for s in hb["strategies"]]
-                hb_timeframes = set(hb.get("timeframes") or [])
-        except Exception:
-            pass
 
     # Load scanner stats from portfolio if available
     port_stats = {}
@@ -4127,8 +4576,8 @@ def api_system_health():
         "health": {
             "overall": "HEALTHY" if engine_data["healthy"] else "DEGRADED",
             "engine": "OK" if engine_data["healthy"] else "ERROR",
-            "binance": "OK" if engine_data.get("binance_connected") else "ERROR",
-            "websocket": "OK" if engine_data.get("websocket_connected") else "ERROR",
+            "binance": _conn_state(engine_data.get("binance_connected")),
+            "websocket": _conn_state(engine_data.get("websocket_connected")),
             "execution": "OK" if engine_data["healthy"] else "ERROR",
             "strategy": "OK" if engine_data["healthy"] else "ERROR",
             "last_heartbeat": engine_data.get("heartbeat_age_seconds", 0)
@@ -4721,7 +5170,7 @@ def _normalize_ledger_trade(record):
         "strategy": record.get("strategy"),
         "timeframe": record.get("timeframe"),
         "status": str(record.get("status") or "CLOSED").upper(),
-        "quantity": record.get("quantity"),
+        "quantity": record.get("quantity", record.get("qty")),
         "entry_price": record.get("entry_price"),
         "exit_price": record.get("exit_price"),
         "net_pnl": float(net_pnl),
@@ -6290,7 +6739,18 @@ def api_multiexchange_router():
         health_mon = MultiExchangeHealthMonitor(list(exchanges.keys()))
         router = MultiExchangeRouter(exchanges, health_monitor=health_mon)
 
-        best_venue, exp_p, est_c, est_s = router.find_best_execution_venue("BTC/USDT", "BUY", 0.05)
+        # TASK-TRUST-001: with no configured venue credentials the router now
+        # refuses to fabricate a best price — report an honest no-data state
+        # instead of an HTTP error so the panel renders an empty state.
+        try:
+            best_venue, exp_p, est_c, est_s = router.find_best_execution_venue("BTC/USDT", "BUY", 0.05)
+        except RuntimeError as e:
+            return jsonify({
+                "status": "NO_DATA",
+                "reason": str(e),
+                "telemetry": router.get_router_telemetry(),
+                "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
+            })
         telemetry = router.get_router_telemetry()
 
         return jsonify({
@@ -6560,16 +7020,12 @@ def _get_real_strategy_matrix():
     analytics = telemetry.compute_summary_analytics() or {}
     by_strategy = analytics.get("by_strategy", {}) or {}
 
+    # TASK-REL-071: the retired testnet engine's heartbeat used to override
+    # this list with the strategies it had loaded. That file is frozen
+    # (2026-11-14) and its list overrode config with a dead engine's
+    # strategies; the live daemon heartbeat carries no strategies list, so
+    # the governance config is now the only source.
     active_strategies = list(getattr(config, "ACTIVE_STRATEGIES", {}).keys())
-    hb_file = os.getenv("TESTNET_HEARTBEAT_FILE", "testnet_heartbeat.json")
-    if os.path.exists(hb_file):
-        try:
-            with open(hb_file, "r", encoding="utf-8") as f:
-                hb = json.load(f)
-            if isinstance(hb.get("strategies"), list) and hb["strategies"]:
-                active_strategies = [s.lower() for s in hb["strategies"]]
-        except Exception:
-            pass
 
     all_names = list(dict.fromkeys(active_strategies + list(by_strategy.keys())))
     allocation = round(100.0 / len(all_names), 1) if all_names else 0.0
@@ -6782,8 +7238,6 @@ if _AUTOSTART_SERVICES:
 
 # --- Pattern Recognition Engine & Order Flow Analyzer Integration ---
 try:
-    from execution.pattern_recognition_engine import engine as pattern_engine
-    from execution.order_flow_analyzer import engine as orderflow_engine
     print("[DASHBOARD] Deep execution modules loaded")
 except Exception as _deep_err:
     print(f"[DASHBOARD] Deep execution modules unavailable: {_deep_err}")

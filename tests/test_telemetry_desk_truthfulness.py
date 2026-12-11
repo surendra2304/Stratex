@@ -7,7 +7,6 @@ once at startup and cannot observe trades written by the engine process afterwar
 """
 
 import json
-import os
 
 import pytest
 
@@ -131,6 +130,89 @@ def test_the_two_ledgers_agree_on_totals(desk):
     telemetry_net = sum(t["net_pnl"] for t in telemetry["trades"])
     assert telemetry_net == pytest.approx(ledger_view["net_pnl"], abs=1e-6)
     assert telemetry["count"] == len(ledger_view["positions"])
+
+
+def test_live_futures_views_use_only_daemon_binance_demo_fills(
+    desk, tmp_path, monkeypatch
+):
+    """The live daemon's measured demo fills outrank its legacy ledger."""
+    from datetime import datetime, timezone
+
+    import dashboard
+
+    now = datetime.now(timezone.utc).timestamp()
+    fill_path = tmp_path / "fill_ledger.jsonl"
+    rows = [
+        {
+            "record_type": "FILL",
+            "engine": "daemon",
+            "venue": "binance_futures",
+            "strategy": "demo_strategy",
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "qty": 0.25,
+            "entry_price": 100.0,
+            "exit_price": 101.0,
+            "gross_pnl": 0.25,
+            "fees": 0.01,
+            "fees_source": "broker",
+            "net_pnl": 0.24,
+            "exit_time": now,
+            "order_id": "demo-fill-1",
+        },
+        {
+            "record_type": "FILL",
+            "engine": "p0-deploy-smoke",
+            "venue": "binance_futures",
+            "strategy": "smoke",
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "qty": 0.25,
+            "entry_price": 100.0,
+            "exit_price": 101.0,
+            "gross_pnl": 0.25,
+            "fees": 0.01,
+            "fees_source": "broker",
+            "net_pnl": 0.24,
+            "exit_time": now,
+            "order_id": "smoke-fill-1",
+        },
+        {
+            "record_type": "FILL",
+            "engine": "daemon",
+            "venue": "paper",
+            "strategy": "demo_strategy",
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "qty": 0.25,
+            "entry_price": 100.0,
+            "exit_price": 101.0,
+            "gross_pnl": 0.25,
+            "fees": 0.01,
+            "fees_source": "broker",
+            "net_pnl": 0.24,
+            "exit_time": now,
+            "order_id": "paper-fill-1",
+        },
+    ]
+    fill_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    monkeypatch.setenv("STRATEX_FILL_LEDGER_FILE", str(fill_path))
+    monkeypatch.delenv("TESTNET_LEDGER_FILE", raising=False)
+    monkeypatch.setattr(dashboard.config, "TRADING_MODE", "FUTURES", raising=False)
+    monkeypatch.setitem(desk.application.config, "TESTING", False)
+
+    trades = desk.get("/api/telemetry/trades?status=CLOSED").get_json()
+    accounting = desk.get("/api/trades").get_json()
+
+    assert trades["count"] == 1
+    assert trades["trades"][0]["trade_id"] == "demo-fill-1"
+    assert trades["trades"][0]["quantity"] == pytest.approx(0.25)
+    assert trades["trades"][0]["net_pnl"] == pytest.approx(0.24)
+    assert trades["trades"][0]["source"] == "BINANCE_DEMO_FILL_LEDGER"
+    assert accounting["total_trades"] == 1
+    assert accounting["net_pnl"] == pytest.approx(0.24)
 
 
 def test_signal_funnel_comes_from_the_forward_runner_log(desk):

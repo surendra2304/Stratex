@@ -1,7 +1,7 @@
 import json
 
 import config
-import strategy_swing
+import strategy_adx_ema  # SignalResult fixture (identical fields); strategy_swing deleted 020ea57b
 from paper_engine.portfolio import PaperPortfolio
 from paper_forward_runner import (
     FROZEN_STRATEGY,
@@ -18,7 +18,7 @@ from stratex_upgrade.decay import SignalDecaySmoother
 
 
 def test_missing_prior_is_allowed_only_for_frozen_paper_experiment(monkeypatch):
-    result = strategy_swing.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
+    result = strategy_adx_ema.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
     monkeypatch.setattr(config, "TRADING_MODE", "PAPER")
 
     accepted, metrics = evaluate_forward_paper_candidate(
@@ -32,7 +32,7 @@ def test_missing_prior_is_allowed_only_for_frozen_paper_experiment(monkeypatch):
 
 
 def test_missing_prior_is_allowed_by_paper_runner_when_exchange_mode_is_futures(monkeypatch):
-    result = strategy_swing.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
+    result = strategy_adx_ema.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
     monkeypatch.setattr(config, "TRADING_MODE", "FUTURES")
 
     accepted, metrics = evaluate_forward_paper_candidate(
@@ -45,7 +45,7 @@ def test_missing_prior_is_allowed_by_paper_runner_when_exchange_mode_is_futures(
 
 
 def test_exchange_profitability_gate_still_rejects_missing_prior():
-    result = strategy_swing.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
+    result = strategy_adx_ema.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
 
     accepted, metrics = ProfitabilityGate().evaluate_signal(
         "BTCUSDT", "BUY", 100.0, 98.0, 104.0, result
@@ -117,7 +117,7 @@ def test_futures_mode_simulated_fill_has_no_exchange_order_client(tmp_path, monk
         filename=str(tmp_path / "portfolio.json"),
         ledger_file=str(tmp_path / "paper_trade_ledger.jsonl"),
     )
-    result = strategy_swing.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
+    result = strategy_adx_ema.SignalResult("BUY", 98.0, 104.0, "RULE_BASED", None, 2.0)
     accepted, metrics = evaluate_forward_paper_candidate(
         FROZEN_STRATEGY, result, "BTCUSDT", "BUY", 100.0, 98.0, 104.0
     )

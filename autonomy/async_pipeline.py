@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import enum
-import math
 import random
 import time
 from typing import Any, Callable, Coroutine
@@ -142,7 +141,7 @@ class AsyncMarketDataEngine:
 
     def __init__(
         self,
-        base_url: str = "https://testnet.binancefuture.com",
+        base_url: str = "https://demo-fapi.binance.com",
         max_connections: int = 50,
         max_keepalive: int = 20,
         concurrency_limit: int = 10,

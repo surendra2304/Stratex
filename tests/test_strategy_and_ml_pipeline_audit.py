@@ -7,14 +7,8 @@ import pytest
 
 import features
 import strategy_adx_ema
-import strategy_aggressor
-import strategy_bollinger
-import strategy_breakout_vol
 import strategy_hybrid
-import strategy_ml
-import strategy_scalper
-import strategy_supertrend
-import strategy_swing
+import strategy_ml  # post-cleanup survivors (020ea57b deleted aggressor/bollinger/breakout_vol/scalper/supertrend/swing)
 
 
 @pytest.fixture
@@ -52,13 +46,7 @@ def test_all_strategies_schema_and_underflow_safety(ohlcv_series):
     """Verifies every strategy handles underflow, empty df, and returns standard SignalResult."""
     strategy_modules = [
         ("adx_ema", strategy_adx_ema),
-        ("supertrend", strategy_supertrend),
-        ("swing", strategy_swing),
-        ("scalper", strategy_scalper),
-        ("aggressor", strategy_aggressor),
         ("ml", strategy_ml),
-        ("bollinger", strategy_bollinger),
-        ("breakout_vol", strategy_breakout_vol),
         ("hybrid", strategy_hybrid)
     ]
 

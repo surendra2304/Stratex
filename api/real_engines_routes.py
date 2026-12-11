@@ -27,8 +27,6 @@ Exposes the 8 unwired real trading engine modules as HTTP endpoints:
 
 from __future__ import annotations
 
-import json
-import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -575,26 +573,17 @@ def ccxt_ticker():
 
 @real_engines_bp.route("/ccxt/order", methods=["POST"])
 def ccxt_order():
-    """Create an order via CCXT."""
-    engines = get_engines()
-    if "ccxt" not in engines:
-        return jsonify({"error": "CCXT module not available"}), 404
+    """Refuse fake fills through this legacy CCXT facade.
 
-    data = request.get_json(silent=True) or {}
-    exchange_name = data.get("exchange", "binance")
-    symbol = data.get("symbol", "BTC/USDT")
-    side = data.get("side", "buy")
-    order_type = data.get("type", "market")
-    amount = data.get("amount", 0.001)
-    price = data.get("price", None)
-
-    exchange = engines["ccxt"]["exchange"](name=exchange_name)
-    result = exchange.create_order(symbol, side, order_type, amount, price)
+    The backing engine returns a local simulated fill and does not submit an
+    exchange order. Keep the route fail-closed so its response cannot be
+    mistaken for execution; demo orders must use the governed pipeline.
+    """
     return jsonify({
-        "status": "ok",
-        "order": result,
+        "error": "This legacy route cannot execute orders; use the governed demo execution pipeline.",
+        "code": "direct_execution_disabled",
         "timestamp": _now_iso(),
-    })
+    }), 410
 
 
 # ─── Hummingbot ────────────────────────────────────────────────────────────────

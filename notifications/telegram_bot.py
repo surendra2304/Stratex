@@ -18,20 +18,19 @@ Features:
 """
 from __future__ import annotations
 
-import logging
 import hashlib
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any
 
 from dotenv import load_dotenv
 import requests
 
 from logger import get_logger
+from notifications.telegram_send_log import append_send_log, classify_send_type
 from panic_state import is_kill_switch_locked, is_panic_active, write_panic_state
-from resilience import sanitize_secrets
 
 load_dotenv()
 
@@ -56,6 +55,17 @@ def _http_ok(resp: Any, data: Any) -> bool:
     status = getattr(resp, "status_code", None)
     status_ok = not isinstance(status, int) or 200 <= status < 300
     return status_ok and bool(data.get("ok"))
+
+
+def _telegram_message_id(data: Any) -> int | None:
+    """Telegram message_id from a sendMessage/sendPhoto response, else None."""
+    if isinstance(data, dict):
+        result = data.get("result")
+        if isinstance(result, dict):
+            message_id = result.get("message_id")
+            if isinstance(message_id, int):
+                return message_id
+    return None
 
 
 def _positions_label(value: Any) -> str:
@@ -101,7 +111,32 @@ class TelegramBotClient:
         self._sent_text_cache: dict[str, float] = {}
         self._portfolio_cache: tuple[float, dict[str, Any]] | None = None
         self._conflict_logged = False
+        # 409-conflict episode state: backoff seconds, episode counter, and the
+        # flag that guarantees exactly ONE owner alert per conflict episode.
+        self._conflict_backoff = 0.0
+        self._conflict_episode_count = 0
+        self._conflict_alert_sent = False
         self._executor: ThreadPoolExecutor | None = None
+        # Webhook mode (TASK-STRATEX-TGWEBHOOK): when TELEGRAM_WEBHOOK_URL is
+        # set the bot registers a webhook instead of long polling, so an
+        # external poller of the same token can no longer consume the owner's
+        # commands (Telegram delivers each update exactly once to the
+        # registered webhook and rejects getUpdates while it is set).
+        self.webhook_url = (
+            os.getenv("TELEGRAM_WEBHOOK_URL")
+            or dotenv_dict.get("TELEGRAM_WEBHOOK_URL")
+            or ""
+        ).strip()
+        self.webhook_secret = (
+            os.getenv("TELEGRAM_WEBHOOK_SECRET")
+            or dotenv_dict.get("TELEGRAM_WEBHOOK_SECRET")
+            or ""
+        ).strip()
+
+    @property
+    def webhook_mode(self) -> bool:
+        """True when the bot is configured to receive updates via webhook."""
+        return bool(self.webhook_url)
 
     @property
     def is_configured(self) -> bool:
@@ -123,10 +158,6 @@ class TelegramBotClient:
             self._multi_venue_engine = create_multi_venue_engine(
                 binance_api_key=os.getenv("BINANCE_API_KEY", ""),
                 binance_secret=os.getenv("BINANCE_API_SECRET", ""),
-                binance_testnet=os.getenv("BINANCE_TESTNET", "true").lower() in ("1", "true", "yes"),
-                oanda_api_key=os.getenv("OANDA_API_KEY", ""),
-                oanda_account_id=os.getenv("OANDA_ACCOUNT_ID", ""),
-                oanda_practice=os.getenv("OANDA_PRACTICE", "true").lower() in ("1", "true", "yes"),
                 starting_balance=float(os.getenv("STRATEX_INITIAL_BALANCE", "1000.0")),
                 max_positions_per_venue=int(os.getenv("STRATEX_MAX_POSITIONS_PER_VENUE", "5")),
                 max_total_positions=int(os.getenv("STRATEX_MAX_TOTAL_POSITIONS", "10")),
@@ -315,8 +346,18 @@ class TelegramBotClient:
     # ==========================================================================
     # OUTBOUND NOTIFICATIONS
     # ==========================================================================
-    def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
-        """Send a message to the authorized chat ID."""
+    def send_message(
+        self, text: str, parse_mode: str = "HTML", send_type: str | None = None
+    ) -> bool:
+        """Send a message to the authorized chat ID.
+
+        A confirmed delivery is appended to the persistent send log
+        (TASK-STR-DAEMON-004: Stratex/state/telegram_sends.jsonl) with its
+        UTC timestamp, send type, dedupe key and Telegram message id.
+        Dedupe-suppressed and failed sends are never logged — the log holds
+        one line per send that actually happened. Logging never changes the
+        send behaviour or the return value.
+        """
         if not self.is_configured:
             logger.debug("[TELEGRAM] Bot not fully configured; message suppressed.")
             return False
@@ -357,6 +398,9 @@ class TelegramBotClient:
                     retry_data = retry_resp.json()
                     if _http_ok(retry_resp, retry_data):
                         _mark_delivered()
+                        self._log_send(
+                            text, dedupe_key, _telegram_message_id(retry_data), send_type
+                        )
                         logger.info("[TELEGRAM] Message sent as plain text (%d chars).", len(text))
                         return True
                 logger.warning(
@@ -366,12 +410,37 @@ class TelegramBotClient:
                 self._sent_text_cache.pop(dedupe_key, None)
                 return False
             _mark_delivered()
+            self._log_send(text, dedupe_key, _telegram_message_id(data), send_type)
             logger.info("[TELEGRAM] Message sent (%d chars).", len(text))
             return True
         except Exception as exc:
             self._sent_text_cache.pop(dedupe_key, None)
             logger.warning("[TELEGRAM] Error sending message: %s", exc)
             return False
+
+    def _log_send(
+        self,
+        text: str,
+        dedupe_key: str | None,
+        message_id: int | None,
+        send_type: str | None,
+    ) -> None:
+        """Append a confirmed delivery to the persistent send log.
+
+        Best-effort only (TASK-STR-DAEMON-004): logging must never break a
+        send, so any failure here is swallowed. Called only after Telegram
+        confirmed delivery — dedupe-suppressed and failed sends never
+        reach this method, so the log holds exactly one line per send.
+        """
+        try:
+            append_send_log(
+                text=text,
+                send_type=send_type or classify_send_type(text),
+                dedupe_key=dedupe_key,
+                message_id=message_id,
+            )
+        except Exception:
+            pass
 
     def send_photo(self, photo_path: str, caption: str = "", parse_mode: str = "HTML") -> bool:
         """Send a chart/image to the authorized chat."""
@@ -390,6 +459,15 @@ class TelegramBotClient:
             if not data.get("ok"):
                 logger.warning("[TELEGRAM] SendPhoto failed: %s", data.get("description"))
                 return False
+            # A photo is a Telegram send too (TASK-STR-DAEMON-004): log it
+            # with its caption as the identifying line. Photos carry no
+            # dedupe key (send_message's 120s dedupe does not apply).
+            self._log_send(
+                caption or os.path.basename(photo_path),
+                None,
+                _telegram_message_id(data),
+                "photo",
+            )
             return True
         except Exception as exc:
             logger.warning("[TELEGRAM] Error sending photo: %s", exc)
@@ -626,13 +704,28 @@ class TelegramBotClient:
     # ==========================================================================
 
     def _format_pnl_report(self, args: list[str] | None = None) -> str:
-        """Format live PnL across both IC Markets and Binance (Combined or Individual)."""
+        """Format live PnL across both IC Markets and Binance (Combined or Individual).
+
+        Batch-2: ``/pnl ledger`` reports daily + rolling 7-day settled PnL from
+        the trade ledger (survives demo-account resets); the combined view
+        appends the same ledger section so the owner always sees settled PnL.
+        """
+        target = (args[0].lower() if args else "combined")
+
+        if target in {"ledger", "settled", "day", "daily", "7d"}:
+            from notifications.ledger_pnl import format_ledger_pnl
+
+            return format_ledger_pnl()
+
         _hub, snap = self._hub()
         pnl = snap.get("pnl")
         if not pnl:
-            return "⚠️ <b>PnL unavailable</b>: no venue responded. Try again in a moment."
+            from notifications.ledger_pnl import format_ledger_pnl
 
-        target = args[0].lower() if args else "combined"
+            return (
+                "⚠️ <b>Live venue PnL unavailable</b> — showing the settled-trade ledger instead:\n\n"
+                + format_ledger_pnl()
+            )
 
         if target in {"icmarkets", "ctrader", "forex", "metals"}:
             if "oanda" not in (pnl.get("venues") or []):
@@ -748,6 +841,15 @@ class TelegramBotClient:
                 f"  • Floating PnL: <code>${(_as_float(bn.get('floating_pnl')) or 0):+,.2f} USDT</code>",
                 "",
             ]
+
+        # Batch-2: append the settled-ledger daily/7-day section so the
+        # combined view always carries ledger-measured PnL too.
+        try:
+            from notifications.ledger_pnl import format_ledger_pnl
+
+            lines += ["", format_ledger_pnl()]
+        except Exception:
+            pass
 
         lines.append(
             "💡 <i>Tip: /pnl binance for crypto detail"
@@ -965,7 +1067,7 @@ class TelegramBotClient:
                 "🤖 <b>FRIDAY Universe — Stratex Autonomous Trading Intelligence</b>\n\n"
                 "<b>Performance</b>\n"
                 "• <code>/summary</code> — Daily / week / month PnL + equity chart\n"
-                "• <code>/pnl [binance|oanda]</code> — Floating &amp; realized PnL\n"
+                "• <code>/pnl [binance|oanda|ledger]</code> — Floating &amp; realized PnL · ledger = settled daily/7-day\n"
                 "• <code>/trades [n]</code> — Last n closed trades with realized PnL\n"
                 "• <code>/risk</code> — Risk dashboard (limits vs. utilisation)\n"
                 "• <code>/chart</code> — Equity curve image\n\n"
@@ -1051,6 +1153,46 @@ class TelegramBotClient:
 
         if cmd in {"/pnl", "/profit"}:
             return self._format_pnl_report(args)
+
+        if cmd in {"/alert", "/alerts", "/price"}:
+            from notifications.price_alerts import PriceAlertEngine, format_rules_help
+
+            engine = PriceAlertEngine()
+            if not args or args[0].lower() in {"help", "?"}:
+                return format_rules_help()
+            sub = args[0].lower()
+            if sub == "add" and len(args) >= 4:
+                symbol, rtype, value = args[1], args[2], args[3]
+                rest = args[4:]
+                rearm = "daily" if "--daily" in [a.lower() for a in rest] else "once"
+                note = " ".join(a for a in rest if not a.startswith("--"))
+                ok, msg, rule = engine.add_rule(symbol, rtype, value, note=note, rearm=rearm)
+                if ok and rule:
+                    extra = f"\n<i>{rule['note']}</i>" if rule.get("note") else ""
+                    return (
+                        "✅ <b>Alert added</b>\n"
+                        f"• <code>{rule['id']}</code> · {rule['symbol']} "
+                        f"{rule['type']} {rule['threshold']} · rearm {rule['rearm']}"
+                        + extra
+                    )
+                return f"⚠️ <b>Could not add alert</b>: {msg}"
+            if sub == "list":
+                rules = engine.load_rules()
+                if not rules:
+                    return "📭 <b>No alert rules.</b>\n\nAdd one: <code>/alert add BTCUSDT above 75000 breakout watch</code>"
+                lines = ["🔔 <b>Alert rules</b>", ""]
+                for r in rules:
+                    state = "🟢" if r.get("active", True) else "⚪️"
+                    note = f" · <i>{r['note']}</i>" if r.get("note") else ""
+                    lines.append(
+                        f"{state} <code>{r.get('id')}</code> · {r.get('symbol')} "
+                        f"{r.get('type')} {r.get('threshold')}{note}"
+                    )
+                return "\n".join(lines)
+            if sub in {"del", "remove", "rm"} and len(args) >= 2:
+                ok, msg = engine.remove_rule(args[1])
+                return ("✅ <b>Alert removed</b> " if ok else "⚠️ ") + msg
+            return format_rules_help()
 
         if cmd in {"/history", "/deals"}:
             return self._format_history_report(args)
@@ -1296,6 +1438,104 @@ class TelegramBotClient:
         except Exception:
             return False
 
+    def set_webhook(self) -> bool:
+        """Register the configured webhook URL with Telegram (TASK-STRATEX-TGWEBHOOK).
+
+        Telegram delivers each update exactly once to the registered webhook
+        and rejects getUpdates for other pollers with 409 while the webhook
+        is set — this is the mechanism that defeats an off-cloud poller of
+        the same bot token. Optional secret_token makes inbound POSTs
+        verifiable via the X-Telegram-Bot-Api-Secret-Token header.
+        """
+        if not self.bot_token or not self.webhook_mode:
+            return False
+        payload = {"url": self.webhook_url,
+                   "allowed_updates": ["message", "edited_message"]}
+        if self.webhook_secret:
+            payload["secret_token"] = self.webhook_secret
+        try:
+            resp = requests.post(
+                f"{DEFAULT_API_BASE}{self.bot_token}/setWebhook",
+                json=payload,
+                timeout=self.timeout,
+            )
+            ok = bool(resp.json().get("ok"))
+            if ok:
+                logger.info(
+                    "[TELEGRAM] Webhook registered (%s); inbound updates now "
+                    "arrive via HTTPS POST and getUpdates is disabled for this "
+                    "token — an external poller can no longer steal commands.",
+                    self.webhook_url,
+                )
+            else:
+                logger.error(
+                    "[TELEGRAM] setWebhook failed: %s", resp.json().get("description")
+                )
+            return ok
+        except Exception as exc:
+            logger.error("[TELEGRAM] setWebhook exception: %s", exc)
+            return False
+
+    def process_webhook_update(self, update: dict[str, Any], secret_header: str | None = None) -> bool:
+        """Authenticate + dispatch ONE webhook-delivered update.
+
+        The caller is an HTTPS endpoint that received POST /telegram-webhook
+        with this JSON body. Returns True when the update was dispatched.
+        Rejects the request when the secret header does not match (when a
+        secret is configured), and drops already-processed update_ids.
+        """
+        if self.webhook_secret:
+            if (secret_header or "") != self.webhook_secret:
+                logger.warning(
+                    "[TELEGRAM] Webhook update rejected: secret token mismatch"
+                )
+                return False
+        if not isinstance(update, dict):
+            return False
+        uid = int(update.get("update_id") or 0)
+        if uid and uid <= self._last_update_id:
+            return False  # duplicate delivery
+        if uid:
+            self._last_update_id = uid
+            self._save_offset()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=3, thread_name_prefix="tg-cmd"
+            )
+        try:
+            self._executor.submit(self.process_update, update)
+        except RuntimeError:
+            self.process_update(update)
+        return True
+
+    def start_listening(self) -> bool:
+        """Start inbound command processing in the configured mode.
+
+        Webhook mode (TELEGRAM_WEBHOOK_URL set): register the webhook via
+        set_webhook() — Telegram then pushes updates to the HTTPS endpoint,
+        which calls process_webhook_update(). No local poller is started, so
+        no fleet-internal 409 is possible and an external getUpdates poller
+        is locked out by Telegram itself.
+
+        Polling mode (default): classic background long-poll thread.
+        """
+        if not self.is_configured:
+            logger.warning("[TELEGRAM] Listening not started: bot not configured.")
+            return False
+        self._load_offset()
+        if self.webhook_mode:
+            ok = self.set_webhook()
+            if not ok:
+                logger.warning(
+                    "[TELEGRAM] Webhook registration failed; falling back to "
+                    "long polling for this process lifetime."
+                )
+                self.start_polling_in_background()
+                return False
+            return True
+        self.start_polling_in_background()
+        return True
+
     def _repo_file(self, name: str) -> str:
         return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), name)
 
@@ -1421,8 +1661,73 @@ class TelegramBotClient:
             f"• Failed: <code>{len(failed)}</code> {', '.join(failed) if failed else ''}\n\n"
             "<i>Realized PnL is booked by the reconciler on its next pass.</i>"
         )
+    def _register_poll_conflict(self) -> float:
+        """Record one 409-conflict observation and return the backoff seconds.
+
+        Telegram returns 409 when another getUpdates poller owns this bot token
+        (run_stratex.py exists precisely to prevent that inside the fleet; the
+        second poller can also be an off-cloud instance). While the conflict
+        persists the OTHER poller consumes the owner's inbound commands, so the
+        daemon must back off instead of hammering, log once per episode (not
+        every cycle), and tell the owner once per episode what is happening.
+        """
+        if self._conflict_backoff <= 0.0:
+            # New conflict episode.
+            self._conflict_backoff = 1.0
+            self._conflict_episode_count += 1
+            self._conflict_alert_sent = False
+            if not self._conflict_logged:
+                logger.error(
+                    "[TELEGRAM] 409 Conflict: another process is polling this bot "
+                    "token. Run only ONE Stratex instance per bot. Backing off "
+                    "with exponential backoff; inbound commands may be consumed "
+                    "by the other poller until it stops."
+                )
+                self._conflict_logged = True
+            # One owner-visible alert per episode: the conflict is silent for
+            # the owner otherwise (their /pnl just never gets answered).
+            self._send_conflict_alert()
+        else:
+            self._conflict_backoff = min(120.0, self._conflict_backoff * 2)
+        return self._conflict_backoff
+
+    def _send_conflict_alert(self) -> None:
+        """Send the once-per-episode owner alert about the 409 conflict.
+
+        Deliberately tolerant of failures: the outbound path can work while
+        polling conflicts, but if it does not, this must never raise into the
+        polling loop. The episode number is embedded so a later episode's alert
+        is a genuinely new message for send_message's 120s dedupe cache.
+        """
+        if self._conflict_alert_sent or not self.is_configured:
+            return
+        try:
+            sent = self.send_message(
+                "\u26a0\ufe0f <b>STRATEX BOT CONFLICT #%d</b>\n"
+                "Another process is polling this bot's token (HTTP 409). Your "
+                "commands here may go unanswered until it stops. I will keep "
+                "retrying with backoff and will notify when I regain control."
+                % self._conflict_episode_count
+            )
+            if sent:
+                self._conflict_alert_sent = True
+        except Exception:
+            # Never let the alert path break polling.
+            pass
+
+    @property
+    def conflict_episode(self) -> int | None:
+        """Current conflict episode number, or None when polling is healthy."""
+        return self._conflict_episode_count if self._conflict_backoff > 0.0 else None
+
     def poll_once(self) -> int:
-        """Poll for new updates once using long polling."""
+        """Poll for new updates once using long polling.
+
+        Returns the number of updates dispatched. On HTTP 409 (another poller
+        owns this token) it registers a conflict episode via
+        ``_register_poll_conflict`` so the polling loop can back off instead of
+        hammering getUpdates every cycle.
+        """
         if not self.is_configured:
             return 0
 
@@ -1432,14 +1737,18 @@ class TelegramBotClient:
         try:
             resp = requests.get(url, params=params, timeout=self.timeout + 15)
             if resp.status_code == 409:
-                # Another process (e.g. the Oracle deployment) owns this bot token.
-                if not getattr(self, "_conflict_logged", False):
-                    logger.error(
-                        "[TELEGRAM] 409 Conflict: another process is polling this bot token. "
-                        "Run only ONE Stratex instance per bot."
-                    )
-                    self._conflict_logged = True
+                self._register_poll_conflict()
                 return 0
+
+            if self._conflict_backoff > 0.0:
+                # Conflict episode ended: the daemon regained its token.
+                logger.info(
+                    "[TELEGRAM] Polling recovered after %d conflict episode(s); "
+                    "inbound commands are ours again. (episode backoff was %.0fs)",
+                    self._conflict_episode_count,
+                    self._conflict_backoff,
+                )
+                self._conflict_backoff = 0.0
             self._conflict_logged = False
 
             data = resp.json()
@@ -1455,9 +1764,18 @@ class TelegramBotClient:
                     continue
                 self._last_update_id = uid
                 dispatched += 1
+                # poll_once can be invoked directly (tests, diagnostics) without
+                # start_polling_in_background; ensure the executor exists so a
+                # dispatch is never silently dropped by the except below.
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(
+                        max_workers=3, thread_name_prefix="tg-cmd"
+                    )
                 try:
                     self._executor.submit(self.process_update, u)
                 except RuntimeError:
+                    # Executor shut down mid-dispatch: run inline so the update
+                    # is still handled rather than lost.
                     self.process_update(u)
 
             if updates:
@@ -1488,7 +1806,14 @@ class TelegramBotClient:
             while self._polling_active:
                 try:
                     self.poll_once()
-                    backoff = 1.0
+                    # poll_once returns normally on 409 too; the conflict
+                    # backoff (if any) must override the normal 1s cadence so
+                    # we stop hammering getUpdates while another poller owns
+                    # the token.
+                    if self._conflict_backoff > 0.0:
+                        backoff = self._conflict_backoff
+                    else:
+                        backoff = 1.0
                 except Exception as exc:
                     logger.warning("[TELEGRAM] Unexpected error in polling loop: %s", exc)
                     backoff = min(30.0, backoff * 2)

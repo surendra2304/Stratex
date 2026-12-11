@@ -12,15 +12,18 @@ CLASSIFICATION RULE (IMMUTABLE):
   30 days with < 30 trades  → INCONCLUSIVE — INSUFFICIENT SAMPLE.
   30 days AND >= 30 trades  → perform full statistical evaluation.
 
-EXPERIMENT: forward_exp_001
-STRATEGY: Swing MACD + 200 EMA (1H BTCUSDT)
+EXPERIMENT: forward_exp_decl0044_union (rebind 2026-12-02: decl_0044 trial 4023)
+STRATEGY: Bollinger p20 + Donchian n55 union (crypto30, 1d)
 MODE: PAPER ONLY — zero Binance orders placed
 
 FROZEN CONFIGURATION — DO NOT MODIFY DURING EXPERIMENT:
-  - Strategy: strategy_swing.py (MACD crossover + 200 EMA, volume filter)
+  - Strategy: strategy_bollinger_donchian_union.py (equal-standing union
+    of bollinger_trend/p20_sd2.0 and donchian_turtle/n55_b26, each with
+    its own judged exit bracket: BR24 SL 2.0 / TP 4.0 and BR26 SL 2.0 /
+    TP 6.0 x ATR(14); conflict -> no signal, fail-closed)
   - Features: features.py (add_features)
-  - Symbol: BTCUSDT
-  - Timeframe: 1h
+  - Symbols: CRYPTO30 (30 symbols, frozen list — see FROZEN_SYMBOLS)
+  - Timeframe: 1d
   - CostEngine: Binance Taker (entry_fee=0.001, exit_fee=0.001,
                                entry_slip=0.0005, exit_slip=0.0005,
                                spread=0.0001)
@@ -30,9 +33,12 @@ FROZEN CONFIGURATION — DO NOT MODIFY DURING EXPERIMENT:
   - Max drawdown: 20%
 
 ARCHITECTURE:
-  1. MarketDataClient (read-only, no credentials) fetches 1H candles
+  1. MarketDataClient (read-only, no credentials) fetches 1d candles
+     for every CRYPTO30 symbol each cycle (fetch limit 300: the member
+     strategies need 260 warmup bars + margin)
   2. features.add_features() computes indicators
-  3. strategy_swing.get_signal() generates BUY/SELL/None — ONLY on past data
+  3. strategy_bollinger_donchian_union.get_signal() generates
+     BUY/SELL/None — ONLY on past data, one signal per symbol per cycle
   4. PaperPortfolio handles all accounting
   5. SignalLogger (append-only, deduplicated) logs every signal
   6. paper_trade_ledger.jsonl is the durable trade record
@@ -74,21 +80,39 @@ HEALTH_FILE = "forward_health.json"
 RECONCILIATION_LOG = "forward_reconciliation.jsonl"
 
 # Frozen strategy parameters — DO NOT CHANGE
-FROZEN_SYMBOL = "BTCUSDT"
-FROZEN_TIMEFRAME = "1h"
-FROZEN_STRATEGY = "strategy_swing_macd_200ema"
+# Rebind 2026-12-02 (decl_0044, trial 4023, WATCH510 §2 APPROVE):
+# the frozen strategy_swing (deleted TASK-STR-CLEANUP-001, OOS PF 0.94)
+# is replaced by the equal-standing union of the two judged
+# FORWARD_TEST members. Panel is the canonical CRYPTO30 list
+# (config_strategy.CRYPTO30_SYMBOLS — pinned equal by test, never
+# edited here independently); timeframe 1d (the members' judged
+# timeframe). Each member keeps its own judged exit bracket, carried
+# by the combo module as distances and re-anchored to the entry price.
+FROZEN_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
+    "ADAUSDT", "LTCUSDT", "LINKUSDT", "DOTUSDT", "TRXUSDT", "AVAXUSDT",
+    "NEARUSDT", "ATOMUSDT", "UNIUSDT", "ETCUSDT", "BCHUSDT", "FILUSDT",
+    "APTUSDT", "ARBUSDT", "OPUSDT", "INJUSDT", "SUIUSDT", "XLMUSDT",
+    "HBARUSDT", "ALGOUSDT", "VETUSDT", "SANDUSDT", "MANAUSDT", "AAVEUSDT",
+]
+FROZEN_TIMEFRAME = "1d"
+FROZEN_STRATEGY = "strategy_bollinger_donchian_union"
 FROZEN_STRATEGY_VERSION = "1.0.0"
 FROZEN_FEATURE_VERSION = "features.py@e090903"
 FROZEN_PARAMS = {
-    "macd_fast": 12,
-    "macd_slow": 26,
-    "macd_signal": 9,
-    "ema_trend": 200,
-    "atr_sl_multiplier": 2.0,
-    "atr_tp_multiplier": 3.0,
-    "min_rel_volume": 1.0,
-    "macd_must_be_negative_for_buy": True,
-    "macd_must_be_positive_for_sell": True,
+    "declaration": "decl_0044_823c2f7c91",
+    "trial": 4023,
+    "bollinger": {"member": "bollinger_trend/p20_sd2.0@crypto30/1d",
+                  "period": 20, "sd": 2.0, "bracket": "BR24",
+                  "sl_atr": 2.0, "tp_atr": 4.0},
+    "donchian": {"member": "donchian_turtle/n55_b26@crypto30/1d",
+                 "n": 55, "b": 26, "bracket": "BR26",
+                 "sl_atr": 2.0, "tp_atr": 6.0},
+    "union": ("LONG if either longs and neither shorts; "
+              "SHORT if either shorts and neither longs; "
+              "conflict -> no signal; "
+              "both-agree -> donchian bracket (judged PF 1.6502 vs 1.1474)"),
+    "win_rate_prior": 0.351613,
 }
 FROZEN_STARTING_CAPITAL = 10000.0
 FROZEN_PLANNED_DAYS = 30
@@ -126,15 +150,23 @@ _profitability_gate = ProfitabilityGate(cost_engine=COST_ENGINE)
 def _get_active_signal(df_feat):
     # The forward experiment is preregistered and immutable. Never let the
     # dashboard's globally selected strategy silently alter this experiment.
+    # Rebind 2026-12-02 (decl_0044): the bound strategy is the
+    # bollinger+donchian union module, imported by the FROZEN_STRATEGY
+    # constant — the import is constant-driven, not a second hardcoded name.
     strat = FROZEN_STRATEGY
     try:
-        mod = importlib.import_module("strategy_swing")
+        mod = importlib.import_module(strat)
         if hasattr(mod, "get_signal"):
             return mod.get_signal(df_feat), strat
     except Exception as e:
         logger.warning(f"Could not load active strategy {strat}: {e}")
-    from strategy_swing import get_signal as swing_signal
-    return swing_signal(df_feat), "strategy_swing_macd_200ema"
+    # No bound strategy: signal generation fails closed here; the rest of
+    # this module (health, reconciliation, candle fetching) is
+    # strategy-agnostic and remains for a future rebind decision.
+    raise RuntimeError(
+        f"frozen strategy {strat} could not be loaded; "
+        "the forward paper experiment has no bound strategy"
+    )
 
 
 def evaluate_forward_paper_candidate(
@@ -235,10 +267,10 @@ def load_or_create_experiment() -> FrozenExperimentConfig:
 
     # ── Create new experiment ──────────────────────────────────────────────
     cfg = FrozenExperimentConfig(
-        experiment_name="forward_exp_001",
+        experiment_name="forward_exp_decl0044_union",
         strategy_name=FROZEN_STRATEGY,
         strategy_version=FROZEN_STRATEGY_VERSION,
-        symbols=[FROZEN_SYMBOL],
+        symbols=list(FROZEN_SYMBOLS),
         timeframe=FROZEN_TIMEFRAME,
         strategy_params=FROZEN_PARAMS,
         cost_config=COST_ENGINE.get_report_dict(),
@@ -248,8 +280,8 @@ def load_or_create_experiment() -> FrozenExperimentConfig:
         max_daily_loss=500.0,
         max_drawdown_pct=0.20,
         leverage=1.0,
-        typical_hold_bars=24,       # 1H bars: ~1 day hold
-        benchmark_hold_bars=24,
+        typical_hold_bars=1,        # 1d bars: ~1 day hold (was 24 x 1h bars)
+        benchmark_hold_bars=1,      # same unit change as typical_hold_bars
         benchmark_n_trades=15,
         benchmark_iterations=1000,
         benchmark_random_seed=42,
@@ -314,7 +346,7 @@ def fetch_candles(symbol: str, interval: str, limit: int = 250) -> pd.DataFrame 
     Returns None on failure — DO NOT substitute synthetic data.
 
     Binance includes the currently forming candle in klines. The frozen
-    experiment is defined on 1H bars, so exposing that partial bar here would
+    experiment is defined on 1d bars, so exposing that partial bar here would
     let the runner evaluate the same bar every minute and count repeated
     intrabar changes as independent observations.
     """
@@ -360,6 +392,17 @@ def filter_closed_candles(df: pd.DataFrame, now_ms: float | None = None) -> pd.D
     cutoff = time.time() * 1000 if now_ms is None else float(now_ms)
     closed = df.loc[close_times.notna() & (close_times < cutoff)].copy()
     return closed.reset_index(drop=True)
+
+
+def _bar_timedelta(timeframe: str) -> pd.Timedelta:
+    """Bar duration for a frozen timeframe string (gap detection)."""
+    return {
+        "15m": pd.Timedelta(minutes=15),
+        "1h": pd.Timedelta(hours=1),
+        "4h": pd.Timedelta(hours=4),
+        "1d": pd.Timedelta(hours=24),
+        "1w": pd.Timedelta(days=7),
+    }.get(timeframe, pd.Timedelta(hours=1))
 
 
 def is_new_completed_bar(timestamp, last_processed_timestamp) -> bool:
@@ -508,10 +551,14 @@ def paper_exit_positions(
     portfolio: PaperPortfolio,
     current_prices: dict,
     df: pd.DataFrame,
+    symbol: str | None = None,
 ):
     """
     Check all open positions for SL/TP hits or exit signal.
     Uses current candle high/low to detect intrabar hits.
+    When ``symbol`` is given (panel mode), only that symbol's positions
+    are checked against this frame — without the filter, one symbol's
+    bar would be compared against every other symbol's SL/TP levels.
     """
     if df is None or df.empty:
         return
@@ -526,6 +573,8 @@ def paper_exit_positions(
             continue
 
         sym = pos["symbol"]
+        if symbol is not None and sym != symbol:
+            continue
         direction = pos["direction"]
         qty = pos["quantity"]
         entry_price = pos["entry_price"]
@@ -597,7 +646,7 @@ class ForwardHealth:
         self.portfolio = "MISSING"
         self.persistence = "LOCAL_EPHEMERAL_ONLY"
         self.reconciliation = "OK"
-        self.storage_scope = "CONTAINER_LOCAL_EPHEMERAL"
+        self.storage_scope = "HOST_LOCAL_UNREPLICATED"
         self.cloud_persistence_status = "NOT_CONFIGURED"
         self.portfolio_file_status = "MISSING"
         self.ledger_file_status = "MISSING"
@@ -606,6 +655,17 @@ class ForwardHealth:
         self.persistence_failure_latched = False
         self.experiment_started_at = experiment_started_at
         self.last_update = time.time()
+        self._cloud_mirror = None
+        self._cloud_mirror_misconfigured = False
+        self._cloud_retry_after = 0.0
+        try:
+            from stratex_agents.forward_mysql_persistence import ForwardMySQLMirror
+
+            self._cloud_mirror = ForwardMySQLMirror.from_env()
+        except ValueError as exc:
+            self._cloud_mirror_misconfigured = True
+            self.cloud_persistence_status = "MISCONFIGURED"
+            logger.error("Forward MySQL persistence configuration invalid: %s", exc)
 
     def set(self, component: str, state: str):
         setattr(self, component, state)
@@ -613,7 +673,7 @@ class ForwardHealth:
         return self._persist()
 
     def refresh_local_storage_status(self, portfolio_path, ledger_path, signal_path):
-        """Verify local artifacts without describing them as cloud-durable."""
+        """Verify local artifacts and mirror them to HeatWave when configured."""
         self.portfolio_file_status = _verify_json_file(portfolio_path)
         self.ledger_file_status = _verify_jsonl_file(ledger_path)
         self.signal_log_file_status = _verify_jsonl_file(signal_path)
@@ -631,10 +691,60 @@ class ForwardHealth:
         if self.persistence_failure_latched:
             self.persistence = "WRITE_FAILED"
             self.portfolio = "WRITE_FAILED"
+        if self._cloud_mirror is not None and time.monotonic() >= self._cloud_retry_after:
+            previous = (self.persistence, self.storage_scope, self.cloud_persistence_status)
+            self.persistence = "OK" if not self.persistence_failure_latched else "WRITE_FAILED"
+            self.storage_scope = "MYSQL_HEATWAVE_AND_HOST_LOCAL_RECOVERY"
+            self.cloud_persistence_status = "OK"
+            try:
+                result = self._cloud_mirror.sync(
+                    ledger_path=ledger_path,
+                    signal_path=signal_path,
+                    equity_path=EQUITY_CURVE_FILE,
+                    portfolio_path=portfolio_path,
+                    health=self._health_snapshot(),
+                )
+                logger.info(
+                    "Forward artifacts mirrored to MySQL HeatWave: events=%d states=%d",
+                    result["events_synced"],
+                    result["states_synced"],
+                )
+                self._cloud_retry_after = 0.0
+            except Exception as exc:
+                _, self.storage_scope, _ = previous
+                self.persistence = (
+                    "WRITE_FAILED" if self.persistence_failure_latched
+                    else "CLOUD_UNAVAILABLE"
+                )
+                self.cloud_persistence_status = "UNAVAILABLE"
+                self._cloud_retry_after = time.monotonic() + 15.0
+                logger.warning(
+                    "Forward MySQL persistence unavailable (%s); local evidence retained",
+                    type(exc).__name__,
+                )
+        elif self._cloud_mirror_misconfigured:
+            self.cloud_persistence_status = "MISCONFIGURED"
         if not self._persist():
             self.portfolio = "WRITE_FAILED"
             return False
         return True
+
+    def _health_snapshot(self):
+        return {
+            "market_data": self.market_data,
+            "strategy": self.strategy,
+            "portfolio": self.portfolio,
+            "persistence": self.persistence,
+            "reconciliation": self.reconciliation,
+            "storage_scope": self.storage_scope,
+            "cloud_persistence_status": self.cloud_persistence_status,
+            "portfolio_file_status": self.portfolio_file_status,
+            "ledger_file_status": self.ledger_file_status,
+            "signal_log_file_status": self.signal_log_file_status,
+            "local_write_status": self.local_write_status,
+            "experiment_started_at": self.experiment_started_at,
+            "last_update": self.last_update,
+        }
 
     def mark_persistence_failure(self):
         self.persistence_failure_latched = True
@@ -861,10 +971,12 @@ def run():
     daily_signals = 0
     daily_trades = 0
     data_events = {"gaps": 0, "stale": 0, "unavailable": 0}
-    last_candle_ts = None
-    last_processed_candle_ts = None
+    # Panel state: one entry per symbol (the loop is single-cycle,
+    # multi-symbol — see the fetch pass below).
+    last_candle_ts = {}          # symbol -> last fetched candle timestamp
+    last_processed_candle_ts = {}  # symbol -> last evaluated completed bar
     open_positions_meta = {}   # pos_id -> {sl, tp}
-    last_known_price = None    # set once market data is fetched; guards daily report
+    last_known_prices = {}     # symbol -> last close; guards daily report
 
     # Reconcile on startup
     run_reconciliation(portfolio, health)
@@ -883,7 +995,7 @@ def run():
     except Exception as e:
         logger.error(f"[PAPER_RUNNER] Failed to start advisory scheduler (non-fatal): {e}")
 
-    POLL_INTERVAL_SECS = 60  # check every 60 seconds; 1H candles change hourly
+    POLL_INTERVAL_SECS = 60  # check every 60 seconds; 1d candles change daily
 
     while True:
         try:
@@ -899,7 +1011,7 @@ def run():
             if today_str != last_day_str:
                 if last_day_str is not None:
                     generate_daily_report(
-                        portfolio, cfg, {FROZEN_SYMBOL: last_known_price} if last_known_price is not None else {},
+                        portfolio, cfg, dict(last_known_prices),
                         last_day_str, daily_signals, daily_trades, data_events,
                     )
                     run_reconciliation(portfolio, health)
@@ -941,70 +1053,51 @@ def run():
                 daily_signals = 0
                 daily_trades = 0
                 data_events = {"gaps": 0, "stale": 0, "unavailable": 0}
-                last_known_price = portfolio.cash  # fallback
+                last_known_prices = {}  # reset for the new day
 
-            # ── Fetch market data ────────────────────────────────────────
-            active_symbol = cfg.symbols[0]
+            # ── Fetch market data: the whole panel ───────────────────────
+            # Rebind 2026-12-02: the judged panel is crypto30 (30 symbols,
+            # 1d bars). Every symbol is fetched each cycle; each symbol is
+            # evaluated at most once per completed daily bar (per-symbol
+            # last_processed_candle_ts below). Fetch limit 300: the member
+            # strategies need 260 warmup bars, and sanitize_ohlcv may drop
+            # rows — the old limit of 250 would starve them to NO_SIGNAL.
             active_tf = cfg.timeframe
-            df = fetch_candles(active_symbol, active_tf, limit=250)
+            frames = {}           # symbol -> raw candles (closed bars only)
+            current_prices = {}   # symbol -> last close
+            for active_symbol in cfg.symbols:
+                df = fetch_candles(active_symbol, active_tf, limit=300)
+                if df is None or df.empty:
+                    data_events["unavailable"] += 1
+                    logger.warning(f"DATA_UNAVAILABLE {active_symbol} — skipping symbol this cycle")
+                    continue
+                frames[active_symbol] = df
 
-            if df is None or df.empty:
+                # Detect data gaps (per symbol)
+                if last_candle_ts.get(active_symbol) is not None:
+                    new_ts = df["timestamp"].iloc[-1]
+                    expected_gap = _bar_timedelta(active_tf)
+                    actual_gap = new_ts - pd.Timestamp(last_candle_ts[active_symbol])
+                    if actual_gap > expected_gap * 1.5:
+                        data_events["gaps"] += 1
+                        logger.warning(f"DATA GAP detected {active_symbol}: {actual_gap}")
+                last_candle_ts[active_symbol] = df["timestamp"].iloc[-1]
+                last_known_prices[active_symbol] = float(df["close"].iloc[-1])
+                current_prices[active_symbol] = last_known_prices[active_symbol]
+
+            if not frames:
                 health.set("market_data", "CRITICAL")
-                data_events["unavailable"] += 1
-                logger.warning("DATA_UNAVAILABLE — skipping cycle")
+                logger.warning("DATA_UNAVAILABLE — no symbol fetched; skipping cycle")
                 time.sleep(POLL_INTERVAL_SECS)
                 continue
-
             health.set("market_data", "OK")
 
-            # Detect data gaps
-            if last_candle_ts is not None:
-                new_ts = df["timestamp"].iloc[-1]
-                expected_gap = pd.Timedelta(hours=1)
-                actual_gap = new_ts - pd.Timestamp(last_candle_ts)
-                if actual_gap > expected_gap * 1.5:
-                    data_events["gaps"] += 1
-                    logger.warning(f"DATA GAP detected: {actual_gap}")
-
-            new_candle_ts = df["timestamp"].iloc[-1]
-            # Polling is more frequent than the strategy timeframe. Process a
-            # completed 1H bar once; otherwise one bar could be counted dozens
-            # of times and drive the decay smoother with repeated observations.
-            if not is_new_completed_bar(new_candle_ts, last_processed_candle_ts):
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-            last_processed_candle_ts = new_candle_ts
-            last_candle_ts = new_candle_ts
-            last_known_price = float(df["close"].iloc[-1])
-            current_prices = {active_symbol: last_known_price}
-            current_ts = df["timestamp"].iloc[-1].timestamp()
-            bar_identity = (
-                f"{FROZEN_STRATEGY}:{active_symbol}:{active_tf}:"
-                f"{pd.Timestamp(new_candle_ts).isoformat()}"
-            )
-            bar_signal_id = str(uuid.uuid5(uuid.NAMESPACE_URL, bar_identity))
-            if signal_logger.has_signal_id(bar_signal_id) or any(
-                pos.get("signal_id") == bar_signal_id
-                for pos in portfolio.positions.values()
-            ):
-                # The signal log and portfolio are persisted independently.
-                # Check both so a restart after a fill but before its log write
-                # cannot simulate the same completed bar a second time.
-                logger.info("[PAPER_SIGNAL] completed bar already recorded; skipping replay")
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
-            # ── Compute features (no lookahead) ──────────────────────────
-            try:
-                df_feat = add_features(df)
-            except Exception as e:
-                health.set("strategy", "DEGRADED")
-                logger.error(f"Feature computation failed: {e}")
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
             # ── Check exits for existing positions ───────────────────────
-            paper_exit_positions(portfolio, current_prices, df_feat)
+            # One pass per symbol on its own latest closed bar. The symbol
+            # filter is load-bearing: without it, one symbol's bar would be
+            # compared against every other symbol's SL/TP levels.
+            for active_symbol, df in frames.items():
+                paper_exit_positions(portfolio, current_prices, df, symbol=active_symbol)
 
             # Attach SL/TP metadata to positions from open_positions_meta
             for pos_id, meta in open_positions_meta.items():
@@ -1012,151 +1105,189 @@ def run():
                     portfolio.positions[pos_id].setdefault("sl", meta.get("sl"))
                     portfolio.positions[pos_id].setdefault("tp", meta.get("tp"))
 
-            # ── Generate signal ──────────────────────────────────────────
-            if not health.is_safe_to_trade():
-                log_signal_record(
-                    signal_logger, current_ts, FROZEN_STRATEGY, active_symbol,
-                    None, None, last_known_price, None, None,
-                    decision="REJECTED", rejection_reason=f"HEALTH_{health.market_data}",
-                    signal_id=bar_signal_id,
+            # ── Generate signals: one pass per symbol ────────────────────
+            for active_symbol, df in frames.items():
+                new_candle_ts = df["timestamp"].iloc[-1]
+                # Polling is more frequent than the strategy timeframe. Process
+                # a completed 1d bar once per symbol; otherwise one bar could
+                # be counted dozens of times and drive the decay smoother
+                # with repeated observations.
+                if not is_new_completed_bar(new_candle_ts, last_processed_candle_ts.get(active_symbol)):
+                    continue
+                last_processed_candle_ts[active_symbol] = new_candle_ts
+                last_known_price = last_known_prices[active_symbol]
+                current_ts = df["timestamp"].iloc[-1].timestamp()
+                bar_identity = (
+                    f"{FROZEN_STRATEGY}:{active_symbol}:{active_tf}:"
+                    f"{pd.Timestamp(new_candle_ts).isoformat()}"
                 )
-                daily_signals += 1
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
-            try:
-                sig_res, strat_name = _get_active_signal(df_feat)
-                if hasattr(sig_res, "side"):
-                    sig = sig_res.side
-                    sl = sig_res.sl
-                    tp = sig_res.tp
-                    raw_conf = getattr(sig_res, "confidence", 1.0)
-                elif isinstance(sig_res, (tuple, list)):
-                    sig = sig_res[0]
-                    sl = sig_res[1] if len(sig_res) > 1 else None
-                    tp = sig_res[2] if len(sig_res) > 2 else None
-                    raw_conf = 1.0
-                else:
-                    sig, sl, tp = None, None, None
-                    raw_conf = 0.0
-            except Exception as e:
-                health.set("strategy", "DEGRADED")
-                logger.error(f"Signal generation failed: {e}")
-                log_signal_record(
-                    signal_logger, current_ts, FROZEN_STRATEGY, active_symbol,
-                    None, None, last_known_price, None, None,
-                    decision="REJECTED", rejection_reason=f"STRATEGY_ERROR:{e}",
-                    signal_id=bar_signal_id,
-                )
-                daily_signals += 1
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
-            daily_signals += 1
-
-            # Qanat Linear Decay Smoothing filter. Missing OOS confidence stays
-            # unknown; the smoother uses categorical direction and reports that
-            # distinction rather than receiving a fabricated confidence value.
-            confidence_status = "UNKNOWN_NOT_ESTIMATED" if raw_conf is None else "STRATEGY_REPORTED_UNCALIBRATED"
-            if sig is not None:
-                raw_side = sig
-                sig, confidence_status = smooth_paper_signal(
-                    active_symbol, active_tf, sig, raw_conf
-                )
-                if sig is None:
-                    logger.info(f"[QANAT DECAY] Candidate filtered on {active_symbol} {active_tf}")
-                    log_signal_record(
-                        signal_logger, current_ts, strat_name, active_symbol,
-                        raw_side, raw_conf, last_known_price, sl, tp,
-                        decision="REJECTED", rejection_reason="SIGNAL_DECAY_FILTERED",
-                        confidence_status=confidence_status,
-                        signal_id=bar_signal_id,
-                    )
-                    portfolio.record_equity_snapshot(current_ts, current_prices)
-                    health.refresh_local_storage_status(portfolio.filename, LEDGER_FILE, SIGNAL_LOG_FILE)
-                    time.sleep(POLL_INTERVAL_SECS)
+                bar_signal_id = str(uuid.uuid5(uuid.NAMESPACE_URL, bar_identity))
+                if signal_logger.has_signal_id(bar_signal_id) or any(
+                    pos.get("signal_id") == bar_signal_id
+                    for pos in portfolio.positions.values()
+                ):
+                    # The signal log and portfolio are persisted independently.
+                    # Check both so a restart after a fill but before its log write
+                    # cannot simulate the same completed bar a second time.
+                    logger.info("[PAPER_SIGNAL] completed bar already recorded; skipping replay")
                     continue
 
-            if sig is None:
-                log_signal_record(
-                    signal_logger, current_ts, strat_name, active_symbol,
-                    None, None, last_known_price, None, None,
-                    decision="NO_SIGNAL",
-                    signal_id=bar_signal_id,
+                # ── Compute features (no lookahead) ──────────────────────
+                try:
+                    df_feat = add_features(df)
+                except Exception as e:
+                    health.set("strategy", "DEGRADED")
+                    logger.error(f"Feature computation failed {active_symbol}: {e}")
+                    continue
+
+                # ── Generate signal ──────────────────────────────────────────
+                if not health.is_safe_to_trade():
+                    log_signal_record(
+                        signal_logger, current_ts, FROZEN_STRATEGY, active_symbol,
+                        None, None, last_known_price, None, None,
+                        decision="REJECTED", rejection_reason=f"HEALTH_{health.market_data}",
+                        signal_id=bar_signal_id,
+                    )
+                    daily_signals += 1
+                    continue
+
+                try:
+                    sig_res, strat_name = _get_active_signal(df_feat)
+                    if hasattr(sig_res, "side"):
+                        sig = sig_res.side
+                        sl = sig_res.sl
+                        tp = sig_res.tp
+                        raw_conf = getattr(sig_res, "confidence", 1.0)
+                    elif isinstance(sig_res, (tuple, list)):
+                        sig = sig_res[0]
+                        sl = sig_res[1] if len(sig_res) > 1 else None
+                        tp = sig_res[2] if len(sig_res) > 2 else None
+                        raw_conf = 1.0
+                    else:
+                        sig, sl, tp = None, None, None
+                        raw_conf = 0.0
+                except Exception as e:
+                    health.set("strategy", "DEGRADED")
+                    logger.error(f"Signal generation failed: {e}")
+                    log_signal_record(
+                        signal_logger, current_ts, FROZEN_STRATEGY, active_symbol,
+                        None, None, last_known_price, None, None,
+                        decision="REJECTED", rejection_reason=f"STRATEGY_ERROR:{e}",
+                        signal_id=bar_signal_id,
+                    )
+                    daily_signals += 1
+                    continue
+
+                # ── Strategy recovered ───────────────────────────────────
+                # A completed evaluation clears the sticky DEGRADED flag
+                # (P22-112: feature/signal failures set strategy DEGRADED,
+                # but no code path ever set it back to OK, so a single
+                # transient error latched the component DEGRADED forever).
+                if health.strategy != "OK":
+                    health.set("strategy", "OK")
+
+                daily_signals += 1
+
+                # Qanat Linear Decay Smoothing filter. Missing OOS confidence stays
+                # unknown; the smoother uses categorical direction and reports that
+                # distinction rather than receiving a fabricated confidence value.
+                confidence_status = "UNKNOWN_NOT_ESTIMATED" if raw_conf is None else "STRATEGY_REPORTED_UNCALIBRATED"
+                if sig is not None:
+                    raw_side = sig
+                    sig, confidence_status = smooth_paper_signal(
+                        active_symbol, active_tf, sig, raw_conf
+                    )
+                    if sig is None:
+                        logger.info(f"[QANAT DECAY] Candidate filtered on {active_symbol} {active_tf}")
+                        log_signal_record(
+                            signal_logger, current_ts, strat_name, active_symbol,
+                            raw_side, raw_conf, last_known_price, sl, tp,
+                            decision="REJECTED", rejection_reason="SIGNAL_DECAY_FILTERED",
+                            confidence_status=confidence_status,
+                            signal_id=bar_signal_id,
+                        )
+                        portfolio.record_equity_snapshot(current_ts, current_prices)
+                        health.refresh_local_storage_status(portfolio.filename, LEDGER_FILE, SIGNAL_LOG_FILE)
+                        continue
+
+                if sig is None:
+                    log_signal_record(
+                        signal_logger, current_ts, strat_name, active_symbol,
+                        None, None, last_known_price, None, None,
+                        decision="NO_SIGNAL",
+                        signal_id=bar_signal_id,
+                    )
+                    # Record equity snapshot every bar regardless
+                    portfolio.record_equity_snapshot(current_ts, current_prices)
+                    health.refresh_local_storage_status(portfolio.filename, LEDGER_FILE, SIGNAL_LOG_FILE)
+                    continue
+
+                # The paper experiment can sample this frozen candidate without
+                # pretending its missing prior is evidence. Exchange modes remain
+                # blocked by the independent testnet engine governance gate.
+                signal_id = bar_signal_id
+                accepted, gate_metrics = evaluate_forward_paper_candidate(
+                    strategy_name=strat_name,
+                    signal_result=sig_res,
+                    symbol=active_symbol,
+                    side=sig,
+                    entry_price=last_known_price,
+                    sl_price=sl,
+                    tp_price=tp,
                 )
-                # Record equity snapshot every bar regardless
+                if not accepted:
+                    log_signal_record(
+                        signal_logger, current_ts, strat_name, active_symbol,
+                        sig, raw_conf, last_known_price, sl, tp,
+                        decision="REJECTED",
+                        rejection_reason=gate_metrics.get("reason", "NEGATIVE_EXPECTED_NET_RETURN"),
+                        evidence_status=gate_metrics.get(
+                            "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
+                        ),
+                        signal_id=signal_id,
+                        confidence_status=confidence_status,
+                    )
+                    portfolio.record_equity_snapshot(current_ts, current_prices)
+                    continue
+
+                # ── Execute paper trade ───────────────────────────────────────
+                fill = paper_execute(
+                    portfolio, sig, active_symbol,
+                    last_known_price, sl, tp, current_prices, LEDGER_FILE,
+                    signal_id=signal_id,
+                    strategy_name=strat_name,
+                    evidence_status=gate_metrics.get(
+                        "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
+                    ),
+                )
+
+                if fill["status"] == "FILLED":
+                    daily_trades += 1
+                    open_positions_meta[fill["pos_id"]] = {"sl": sl, "tp": tp}
+                    log_signal_record(
+                        signal_logger, current_ts, strat_name, active_symbol,
+                        sig, raw_conf, last_known_price, sl, tp, decision="TRADED",
+                        evidence_status=gate_metrics.get(
+                            "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
+                        ),
+                        signal_id=signal_id,
+                        confidence_status=confidence_status,
+                    )
+                else:
+                    log_signal_record(
+                        signal_logger, current_ts, strat_name, active_symbol,
+                        sig, raw_conf, last_known_price, sl, tp,
+                        decision="REJECTED", rejection_reason=fill["reason"],
+                        evidence_status=gate_metrics.get(
+                            "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
+                        ),
+                        signal_id=signal_id,
+                        confidence_status=confidence_status,
+                    )
+
                 portfolio.record_equity_snapshot(current_ts, current_prices)
+                health.set("portfolio", "OK")
                 health.refresh_local_storage_status(portfolio.filename, LEDGER_FILE, SIGNAL_LOG_FILE)
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
-            # The paper experiment can sample this frozen candidate without
-            # pretending its missing prior is evidence. Exchange modes remain
-            # blocked by the independent testnet engine governance gate.
-            signal_id = bar_signal_id
-            accepted, gate_metrics = evaluate_forward_paper_candidate(
-                strategy_name=strat_name,
-                signal_result=sig_res,
-                symbol=active_symbol,
-                side=sig,
-                entry_price=last_known_price,
-                sl_price=sl,
-                tp_price=tp,
-            )
-            if not accepted:
-                log_signal_record(
-                    signal_logger, current_ts, strat_name, active_symbol,
-                    sig, raw_conf, last_known_price, sl, tp,
-                    decision="REJECTED",
-                    rejection_reason=gate_metrics.get("reason", "NEGATIVE_EXPECTED_NET_RETURN"),
-                    evidence_status=gate_metrics.get(
-                        "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
-                    ),
-                    signal_id=signal_id,
-                    confidence_status=confidence_status,
-                )
-                portfolio.record_equity_snapshot(current_ts, current_prices)
-                time.sleep(POLL_INTERVAL_SECS)
-                continue
-
-            # ── Execute paper trade ───────────────────────────────────────
-            fill = paper_execute(
-                portfolio, sig, active_symbol,
-                last_known_price, sl, tp, current_prices, LEDGER_FILE,
-                signal_id=signal_id,
-                strategy_name=strat_name,
-                evidence_status=gate_metrics.get(
-                    "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
-                ),
-            )
-
-            if fill["status"] == "FILLED":
-                daily_trades += 1
-                open_positions_meta[fill["pos_id"]] = {"sl": sl, "tp": tp}
-                log_signal_record(
-                    signal_logger, current_ts, strat_name, active_symbol,
-                    sig, raw_conf, last_known_price, sl, tp, decision="TRADED",
-                    evidence_status=gate_metrics.get(
-                        "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
-                    ),
-                    signal_id=signal_id,
-                    confidence_status=confidence_status,
-                )
-            else:
-                log_signal_record(
-                    signal_logger, current_ts, strat_name, active_symbol,
-                    sig, raw_conf, last_known_price, sl, tp,
-                    decision="REJECTED", rejection_reason=fill["reason"],
-                    evidence_status=gate_metrics.get(
-                        "evidence_status", "UNVALIDATED_PAPER_EXPERIMENT"
-                    ),
-                    signal_id=signal_id,
-                    confidence_status=confidence_status,
-                )
-
-            portfolio.record_equity_snapshot(current_ts, current_prices)
-            health.set("portfolio", "OK")
-            health.refresh_local_storage_status(portfolio.filename, LEDGER_FILE, SIGNAL_LOG_FILE)
 
         except KeyboardInterrupt:
             logger.info("Runner interrupted by operator.")

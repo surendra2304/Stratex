@@ -52,6 +52,26 @@ def test_intent_requires_valid_venue_environment_and_protective_levels():
         )
 
 
+@pytest.mark.parametrize(
+    ("side", "stop_loss", "take_profit"),
+    [("BUY", 120.0, 90.0), ("SELL", 90.0, 120.0)],
+)
+def test_intent_rejects_crossed_protection_before_venue_submission(
+    side, stop_loss, take_profit,
+):
+    venue = FakeVenue()
+
+    with pytest.raises(ValueError, match="stop_loss must be"):
+        TradeIntent(
+            venue="binance", symbol="BTCUSDT", side=side,
+            order_type="MARKET", quantity=0.001,
+            environment="binance_demo", stop_loss=stop_loss,
+            take_profit=take_profit, strategy="test_strategy",
+        )
+
+    assert venue.calls == []
+
+
 def test_order_store_duplicate_and_conflict_are_atomic(tmp_path):
     store = OrderIntentStore(str(tmp_path / "orders.sqlite3"))
     first = intent()

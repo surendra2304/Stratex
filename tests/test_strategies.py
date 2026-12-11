@@ -1,16 +1,10 @@
 import pandas as pd
 import pytest
 
-import strategy_aggressor
-import strategy_ml
-import strategy_scalper
-import strategy_swing
+import strategy_ml  # post-cleanup survivor (020ea57b deleted aggressor/scalper/swing)
 
 strategies = [
-    strategy_scalper,
-    strategy_swing,
     strategy_ml,
-    strategy_aggressor
 ]
 
 @pytest.mark.parametrize("strat", strategies)

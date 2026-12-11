@@ -8,9 +8,9 @@ exchange API calls.
 from __future__ import annotations
 
 import hashlib
+import math
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 from fastapi import APIRouter, HTTPException
 
@@ -159,6 +159,16 @@ class LiveExecutionEngine:
         """Check if an order passes risk management."""
         reasons = []
         passed = True
+
+        # This engine's market-data client is a placeholder. A market order
+        # without an explicit reference price cannot be sized against the
+        # account cap, so fail closed instead of treating notional as zero.
+        if not math.isfinite(order.quantity) or order.quantity <= 0:
+            reasons.append("Order quantity must be finite and positive")
+            passed = False
+        if not math.isfinite(order.price) or order.price <= 0:
+            reasons.append("A finite positive reference price is required for risk sizing")
+            passed = False
 
         current_position = self._positions.get(order.symbol)
         current_qty = current_position.quantity if current_position else 0.0

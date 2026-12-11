@@ -19,6 +19,7 @@ import datetime
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import asdict, is_dataclass
 from typing import Any
@@ -26,6 +27,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 
 import config
+import daemon_book
 from advisory_params import get_advisory_overlay
 from api.validation import RequestValidationError, get_str, json_body
 from audit.audit_manager import get_audit_manager, get_idempotency_store, persisted_hash
@@ -35,8 +37,6 @@ from security_hardening import SCOPE_FRIDAY, require_api_scope
 from panic_state import is_kill_switch_locked, is_panic_active, kill_switch_lock_file, write_panic_state
 from telemetry.health_guard import (
     MAX_TELEMETRY_STALENESS_SECONDS,
-    StaleTelemetryError,
-    check_telemetry_freshness,
 )
 
 logger = get_logger("friday_supervision")
@@ -87,6 +87,10 @@ def _is_kill_switch_locked() -> bool:
 _LAST_MARKET_ANALYSIS: dict[str, Any] | None = None
 _LAST_MARKET_ANALYSIS_TS: float = 0.0
 _MARKET_ANALYSIS_INTERVAL_SEC: float = 60.0
+# TASK-VOI-006: single-flight guard for the background analysis refresh —
+# at most one refresh thread runs at a time; status reads never wait on it.
+_ANALYSIS_REFRESH_LOCK = threading.Lock()
+_ANALYSIS_REFRESH_RUNNING = False
 
 
 def _safe_engine():
@@ -98,34 +102,6 @@ def _safe_engine():
     except Exception as exc:
         logger.debug(f"[FRIDAY_SUPERVISION] Engine unavailable: {exc}")
         return None
-
-
-def _state_file_path(engine=None) -> str:
-    if engine is not None and getattr(engine, "state_file", None):
-        return str(engine.state_file)
-    here = os.path.dirname(os.path.abspath(__file__))
-    repo_root = os.path.dirname(here)
-    candidates = [
-        os.path.join(os.getcwd(), "state", "cloud_portfolio_state.json"),
-        os.path.join(repo_root, "state", "cloud_portfolio_state.json"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return path
-    return os.path.join(repo_root, "state", "cloud_portfolio_state.json")
-
-
-def _read_cloud_state(engine=None) -> dict[str, Any]:
-    path = _state_file_path(engine)
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:
-        logger.debug(f"[FRIDAY_SUPERVISION] Could not read cloud state: {exc}")
-        return {}
 
 
 def _position_to_dict(pos: Any) -> dict[str, Any]:
@@ -177,49 +153,61 @@ def _signal_to_dict(sig: Any) -> dict[str, Any]:
     return out
 
 
-def _last_trade_time(engine, positions: list[dict[str, Any]]) -> str | None:
-    # Prefer the engine's execution journal (real fills).
+def _latest_fill_exit_time() -> str | None:
+    """Latest exit_time in the phase-2 fill ledger, as an ISO string.
+
+    The ledger is the same source the supervision scorecard block reports
+    from. Fails soft to None — the caller falls back to the heartbeat's
+    last_strategy_evaluation.
+    """
     try:
-        journal = getattr(engine, "execution_journal", None)
-        if isinstance(journal, list) and journal:
-            last = journal[-1]
-            if isinstance(last, dict):
-                ts = last.get("timestamp") or last.get("time")
-                if ts:
-                    return str(ts)
-    except Exception:
-        pass
-    # Fall back to the most recent position open time.
-    try:
-        opened = [p.get("opened_at") for p in positions if p.get("opened_at")]
-        if opened:
-            return str(max(opened))
-    except Exception:
-        pass
-    # Fall back to cloud state updated_at.
-    try:
-        state = _read_cloud_state(engine)
-        ts = state.get("updated_at")
-        if ts:
-            return str(ts)
-    except Exception:
-        pass
-    return None
+        try:
+            from measurement import fill_ledger
+        except Exception:
+            import fill_ledger  # type: ignore
+        fills = fill_ledger.read_fills()
+    except Exception as exc:
+        logger.debug(f"[FRIDAY_SUPERVISION] fill ledger unavailable: {exc}")
+        return None
+    latest: float | None = None
+    for row in fills or []:
+        try:
+            ts = float(row.get("exit_time") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts > 0 and (latest is None or ts > latest):
+            latest = ts
+    if latest is None:
+        return None
+    return (
+        datetime.datetime.fromtimestamp(latest, datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def _real_trading_data(engine=None) -> dict[str, Any]:
-    """Collect real trading data from the engine (or its persisted state)."""
-    if engine is None:
-        engine = _safe_engine()
+    """The live trading book, composed from the multi-venue daemon's state.
 
-    positions: list[dict[str, Any]] = []
-    balance = None
-    unrealized_pnl = 0.0
-    last_trade = None
-    max_positions = None
-    trading_mode = "ctrader_demo"
+    Composition (daemon_book): aggregates from state/daemon_heartbeat.json
+    — the daemon's own venue-derived view, the same figures /health
+    serves — and position rows from state/forward_scorecard.json. The
+    retired MT5 engine and its cloud_portfolio_state.json are NOT
+    consulted: that file froze on 2026-11-08 (balance 10792.8, zero
+    positions) and reported an empty book while the daemon traded. The
+    ``engine`` argument is retained for caller compatibility; this
+    composition never consults it (the engine remains in use for the
+    analyze path's signal generation only).
+
+    Degradation: when the heartbeat gate fails the daemon is reported
+    unavailable (``engine_data_status``) with an empty book — last
+    figures are never served as live. When the scorecard is missing or
+    stale, aggregates still serve and the position list is withheld with
+    ``positions_source: "unavailable"``. The headline count is always
+    the heartbeat's venue-derived count; the row list is served as-is
+    and never padded or trimmed to force a match.
+    """
     panic_active = False
-
     try:
         from panic_state import is_panic_active, is_kill_switch_locked
 
@@ -227,88 +215,95 @@ def _real_trading_data(engine=None) -> dict[str, Any]:
     except Exception:
         pass
 
-    if engine is not None:
-        max_positions = getattr(engine, "max_active_positions", None)
-        trading_mode = "ctrader_demo"
-        # Balance
-        try:
-            bal = engine.get_account_balance()
-            if isinstance(bal, dict):
-                usd = bal.get("USD", {})
-                if isinstance(usd, dict):
-                    if usd.get("total") is not None:
-                        balance = float(usd.get("total"))
-                    if usd.get("unrealized_pnl") is not None:
-                        unrealized_pnl = float(usd.get("unrealized_pnl"))
-        except Exception as exc:
-            logger.debug(f"[FRIDAY_SUPERVISION] get_account_balance failed: {exc}")
-        # Positions
-        try:
-            for pos in engine.get_active_positions() or []:
-                positions.append(_position_to_dict(pos))
-        except Exception as exc:
-            logger.debug(f"[FRIDAY_SUPERVISION] get_active_positions failed: {exc}")
-        # Unrealized PnL from positions if balance call did not provide it.
-        if not positions:
-            pass
-        else:
-            try:
-                unrealized_pnl = round(sum(float(p.get("unrealized_pnl") or 0.0) for p in positions), 2)
-            except Exception:
-                pass
-        last_trade = _last_trade_time(engine, positions)
+    trading_mode = "multi_venue_demo"
+    book = daemon_book.live_book()
+    heartbeat = book["heartbeat"]
+    scorecard = book["scorecard"]
+    positions_as_of = scorecard["generated_at"] if scorecard else None
 
-    # Fallback to persisted state file.
-    state = _read_cloud_state(engine)
-    if balance is None:
-        try:
-            if state.get("balance") is not None:
-                balance = float(state.get("balance"))
-        except (TypeError, ValueError):
-            balance = None
-    if balance is None:
-        balance = 0.0
-    if not positions and isinstance(state.get("positions"), dict):
-        for sym, pdata in state.get("positions", {}).items():
-            if isinstance(pdata, dict):
-                positions.append(dict(pdata))
-
-    # Market conditions: combine capacity + last analysis.
-    active_count = len(positions)
-    capacity_pct = 0.0
-    if max_positions and max_positions > 0:
-        capacity_pct = round((active_count / max_positions) * 100.0, 1)
     market_conditions: dict[str, Any] = {
         "trading_mode": trading_mode,
-        "venue": "ctrader_demo",
-        "max_positions": max_positions,
-        "active_positions": active_count,
-        "capacity_used_pct": capacity_pct,
-        "at_capacity": bool(max_positions and active_count >= max_positions),
+        "venue": "binance_futures_demo",
+        "max_positions": None,
+        "active_positions": 0,
+        "capacity_used_pct": 0.0,
+        "at_capacity": False,
         "panic_active": panic_active,
         "last_analysis": None,
+        "last_analysis_age_sec": None,
     }
     global _LAST_MARKET_ANALYSIS
     if _LAST_MARKET_ANALYSIS:
         market_conditions["last_analysis"] = _LAST_MARKET_ANALYSIS.get("analysis_timestamp")
+        # TASK-REL-071: surface the evaluation age (seconds since the last
+        # _ensure_market_analysis refresh completed) next to its timestamp,
+        # so staleness is visible without parsing ISO strings. None while
+        # no refresh has ever published (cold process).
+        market_conditions["last_analysis_age_sec"] = (
+            round(time.time() - _LAST_MARKET_ANALYSIS_TS, 1)
+            if _LAST_MARKET_ANALYSIS_TS else None
+        )
         market_conditions["last_analysis_signals"] = _LAST_MARKET_ANALYSIS.get("signal_count")
         market_conditions["buy_signals"] = _LAST_MARKET_ANALYSIS.get("buy_signals")
         market_conditions["sell_signals"] = _LAST_MARKET_ANALYSIS.get("sell_signals")
 
+    if heartbeat is None:
+        return {
+            "positions": [],
+            "open_positions": [],
+            "current_positions": [],
+            "position_count": 0,
+            "open_positions_count": 0,
+            "balance": 0.0,
+            "cash": 0.0,
+            "unrealized_pnl": 0.0,
+            "last_trade_time": None,
+            "max_positions": None,
+            "market_conditions": market_conditions,
+            "trading_mode": trading_mode,
+            "panic_active": panic_active,
+            "engine_source": "multi_venue_daemon",
+            "engine_data_status": "daemon_unavailable",
+            "positions_source": "unavailable",
+            "positions_as_of": positions_as_of,
+        }
+
+    def _as_int(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _as_float(value: Any) -> float:
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    position_count = _as_int(heartbeat.get("open_positions"))
+    balance = _as_float(heartbeat.get("total_balance"))
+    unrealized_pnl = _as_float(heartbeat.get("unrealized_pnl"))
+    market_conditions["active_positions"] = position_count
+
     return {
-        "positions": positions,
-        "open_positions": positions,
-        "current_positions": positions,
-        "position_count": active_count,
-        "open_positions_count": active_count,
-        "balance": round(float(balance), 2),
-        "cash": round(float(balance), 2),
-        "unrealized_pnl": round(float(unrealized_pnl), 2),
-        "last_trade_time": last_trade,
-        "max_positions": max_positions,
+        "positions": book["rows"],
+        "open_positions": book["rows"],
+        "current_positions": book["rows"],
+        "position_count": position_count,
+        "open_positions_count": position_count,
+        "balance": round(balance, 2),
+        "cash": round(balance, 2),
+        "unrealized_pnl": round(unrealized_pnl, 2),
+        "last_trade_time": _latest_fill_exit_time()
+        or heartbeat.get("last_strategy_evaluation"),
+        "max_positions": None,
         "market_conditions": market_conditions,
         "trading_mode": trading_mode,
         "panic_active": panic_active,
+        "engine_source": "multi_venue_daemon",
+        "engine_data_status": "ok",
+        "positions_source": "unavailable" if book["rows_withheld"] else "forward_scorecard",
+        "positions_as_of": positions_as_of,
     }
 
 
@@ -429,29 +424,351 @@ def _run_market_analysis(payload: Any = None) -> dict[str, Any]:
     return result
 
 
+def _refresh_market_analysis(engine=None) -> None:
+    """Run one market-analysis refresh cycle (the pre-VOI-006 inline body).
+
+    Executed on a background thread (see ``_ensure_market_analysis``); on
+    completion ``_run_market_analysis`` republishes ``_LAST_MARKET_ANALYSIS``
+    and its timestamp, which is what status reads serve.
+    """
+    global _ANALYSIS_REFRESH_RUNNING
+    try:
+        engine = _safe_engine() if engine is None else engine
+        symbols = None
+        timeframes = None
+        if engine is not None:
+            symbols = list(getattr(engine, "symbols", []) or [])[:5]
+            timeframes = list(getattr(engine, "timeframes", []) or [])[:1]
+        _run_market_analysis({"symbols": symbols, "timeframes": timeframes})
+    except Exception as exc:
+        logger.debug(f"[FRIDAY_SUPERVISION] Market analysis refresh failed: {exc}")
+    finally:
+        with _ANALYSIS_REFRESH_LOCK:
+            _ANALYSIS_REFRESH_RUNNING = False
+
+
 def _ensure_market_analysis(engine=None) -> None:
-    global _LAST_MARKET_ANALYSIS_TS
+    """Make sure a market-analysis refresh is under way if the snapshot is stale.
+
+    TASK-VOI-006: this used to run the refresh SYNCHRONOUSLY inside the
+    read-only status path (``_get_engine_status_summary`` backs both the
+    supervision GET and the mesh ``status`` task FRIDAY's voice brain
+    waits on). A refresh evaluates up to 5 symbols through the strategy
+    engine with market-data fetches and measured 24.5 s cold on Server 1
+    (69 s under multi-crew load, 2026-11-15 03:19 IST) — paid inline by
+    whichever status call arrived first after the 60 s TTL, which for
+    sporadic voice delegations was effectively every call, and it is
+    what pushed spoken Stratex answers past the 60 s voice brain budget
+    (TASK-VOI-005 attempts: 63.28 s timeout, 46.99 s). The balance,
+    positions and ledger figures a status answer actually reports come
+    from ``_real_trading_data`` / the fill ledger, not from the analysis;
+    the analysis only feeds the ``last_market_analysis`` /
+    ``market_conditions`` fields, which carry their own timestamp.
+
+    Now: if the snapshot is stale and no refresh is running, start ONE
+    background refresh and return immediately. The caller serves the
+    last computed snapshot (or none, on a cold process) with its
+    ``analysis_timestamp`` visible, so staleness is disclosed in the
+    payload rather than hidden behind a blocked request.
+    """
+    global _ANALYSIS_REFRESH_RUNNING
+    # TASK-REL-070: no new background work after a stop request (test
+    # harness shutdown) — a refresh spawned here would outlive the session
+    # and trip the interpreter-shutdown abort the stop exists to prevent.
+    if _STATUS_SUMMARY_KEEPER_STOP.is_set():
+        return
     now = time.time()
-    if _LAST_MARKET_ANALYSIS is None or (now - _LAST_MARKET_ANALYSIS_TS) >= _MARKET_ANALYSIS_INTERVAL_SEC:
+    if _LAST_MARKET_ANALYSIS is not None and (now - _LAST_MARKET_ANALYSIS_TS) < _MARKET_ANALYSIS_INTERVAL_SEC:
+        return
+    with _ANALYSIS_REFRESH_LOCK:
+        if _ANALYSIS_REFRESH_RUNNING:
+            return
+        _ANALYSIS_REFRESH_RUNNING = True
+    thread = threading.Thread(
+        target=_refresh_market_analysis,
+        args=(engine,),
+        daemon=True,
+        name="stratex-market-analysis-refresh",
+    )
+    try:
+        thread.start()
+    except Exception as exc:
+        with _ANALYSIS_REFRESH_LOCK:
+            _ANALYSIS_REFRESH_RUNNING = False
+        logger.debug(f"[FRIDAY_SUPERVISION] Market analysis refresh could not start: {exc}")
+
+
+def _ledger_scorecard_block() -> dict[str, Any] | None:
+    """Compact fill-ledger scorecard for FRIDAY's portfolio answers.
+
+    TASK-STR-ANS-001: the supervision payload carried balances and
+    positions but no recorded P&L, so even a FRIDAY answer that rendered
+    the snapshot could not say what the ledger shows. The block is
+    computed from the phase-2 fill ledger ONLY
+    (measurement.scorecard.build_scorecard — the same generator behind
+    state/scorecard.json) and fails soft: any error omits the block
+    rather than breaking the status answer.
+    """
+    try:
+        from measurement import scorecard as _scorecard
+
+        card = _scorecard.build_scorecard()
+    except Exception as exc:
+        logger.debug(f"[FRIDAY_SUPERVISION] scorecard unavailable: {exc}")
+        return None
+    try:
+        totals = card.get("totals") or {}
+        strategies: dict[str, Any] = {}
+        for name, stats in (card.get("strategies") or {}).items():
+            if not isinstance(stats, dict):
+                continue
+            strategies[str(name)] = {
+                "trades": stats.get("trades"),
+                "net_pnl": stats.get("net_pnl"),
+                "profit_factor": stats.get("profit_factor"),
+                "win_rate": stats.get("win_rate"),
+            }
+        return {
+            "generated_at": card.get("generated_at"),
+            "source": card.get("source"),
+            "total_fills": card.get("total_fills"),
+            "totals": {
+                "trades": totals.get("trades"),
+                "net_pnl": totals.get("net_pnl"),
+                "win_rate": totals.get("win_rate"),
+                "profit_factor": totals.get("profit_factor"),
+                "expectancy_net_per_trade": totals.get("expectancy_net_per_trade"),
+                "max_drawdown": totals.get("max_drawdown"),
+                "fees": totals.get("fees"),
+            },
+            "strategies": strategies,
+            "reset_boundaries": len(card.get("reset_boundaries") or []),
+        }
+    except Exception as exc:
+        logger.debug(f"[FRIDAY_SUPERVISION] scorecard shaping failed: {exc}")
+        return None
+
+
+# TASK-FRD-011: status-summary snapshot cache (the TASK-VOI-006 pattern,
+# applied to the trading data itself). A status read used to call the
+# live engine (get_account_balance / get_active_positions / cloud-state
+# load) inline on EVERY request. Measured on production (FRD-005 re-run
+# 20261116-103839 + FRD-011 probes): the execute's wall time was 14 s in
+# the run and 24–90+ s under load, while the handler's own measured
+# execution was only ~4 s of one 24 s sample — the read pays engine and
+# process contention it does not need. The figures a status answer
+# reports (balance, positions, ledger scorecard) change on the engine's
+# own cycle cadence, so the summary is computed once and served from
+# the snapshot: fresh inside the TTL, stale-while-revalidate (one
+# background refresh, single-flight) up to the hard staleness bound —
+# Stratex's own telemetry limit (MAX_TELEMETRY_STALENESS_SECONDS = 60 s,
+# advisory_gate.py) — and computed synchronously beyond it rather than
+# serving ancient money data. The payload's "timestamp" is the
+# snapshot's compute time, so its age is visible, not hidden.
+_STATUS_SUMMARY_TTL_S: float = 10.0
+_STATUS_SUMMARY_MAX_STALE_S: float = 60.0
+_STATUS_SUMMARY_CACHE: dict[str, Any] | None = None
+_STATUS_SUMMARY_TS: float = 0.0
+_STATUS_SUMMARY_LOCK = threading.Lock()
+_STATUS_SUMMARY_REFRESHING = False
+
+
+def _refresh_status_summary() -> None:
+    global _STATUS_SUMMARY_CACHE, _STATUS_SUMMARY_TS, _STATUS_SUMMARY_REFRESHING
+    try:
+        data = _compute_engine_status_summary()
+        with _STATUS_SUMMARY_LOCK:
+            _STATUS_SUMMARY_CACHE = data
+            _STATUS_SUMMARY_TS = time.time()
+    except Exception as exc:
+        logger.debug(f"[FRIDAY_SUPERVISION] status summary refresh failed: {exc}")
+    finally:
+        with _STATUS_SUMMARY_LOCK:
+            _STATUS_SUMMARY_REFRESHING = False
+
+
+# TASK-FRD-013: snapshot keeper. The FRD-011 cache serves reads inside the
+# TTL / SWR window, but a read that arrives cold (no snapshot yet) or past
+# the 60 s hard bound pays _compute_engine_status_summary() SYNCHRONOUSLY —
+# and that compute is unbounded: its first call in a process also constructs
+# the autonomous-engine singleton (full strategy-registry load). Production
+# incident 2026-11-16 13:38 IST: Stratex.service had restarted at 13:26:37
+# (deploy), so the owner's figures question was the FIRST status read in
+# the new process — audit logged 13:38:13, response completed 13:39:16
+# (63 s server-side: registry flood + engine construction inline), while
+# FRIDAY's mesh budget is 30 s → "Stratex could not answer that:
+# ReadTimeout" at calm host load (0.42). A warm process answered the same
+# path in 4 s (12:22). Status questions are sporadic (minutes apart), so
+# the read-driven refresh cadence the cache design assumed never happens.
+# The keeper supplies that cadence instead: started once from dashboard
+# startup, it computes the snapshot immediately and refreshes it every
+# _STATUS_SUMMARY_KEEPER_INTERVAL_S via the same single-flight machinery,
+# so in a running process a read always lands inside the TTL/SWR window
+# and the snapshot never ages past the 60 s telemetry bound (FRD-011's
+# "never serve ancient money data" contract is preserved — the bound is
+# now enforced by cadence, not by making a reader pay the compute).
+_STATUS_SUMMARY_KEEPER_INTERVAL_S: float = 30.0
+_STATUS_SUMMARY_KEEPER_THREAD: threading.Thread | None = None
+_STATUS_SUMMARY_KEEPER_LOCK = threading.Lock()
+# TASK-REL-070: shutdown signal for the keeper (and for the refresh threads
+# it spawns). The keeper is an infinite-loop daemon thread; a test process
+# that imports the Stratex dashboard starts it at import time, and each
+# keeper pass can spawn a long-running market-analysis refresh thread that
+# keeps logging while it runs. If either thread is alive when CPython
+# finalizes, the interpreter aborts (Fatal Python error:
+# _enter_buffered_busy ... at interpreter shutdown, possibly due to daemon
+# threads -> SIGABRT -> exit 134) after every test passed. Production never
+# sets this event; the root test harness sets it via
+# stop_status_summary_keeper() at session end.
+_STATUS_SUMMARY_KEEPER_STOP = threading.Event()
+
+
+def _keeper_refresh_once() -> bool:
+    """One keeper refresh pass: claim the single-flight slot and refresh.
+
+    Returns True when this pass ran the refresh, False when a refresh was
+    already in flight (the read path's SWR refresh or a previous keeper
+    pass still computing) — the next pass retries.
+    """
+    global _STATUS_SUMMARY_REFRESHING
+    with _STATUS_SUMMARY_LOCK:
+        if _STATUS_SUMMARY_REFRESHING:
+            return False
+        _STATUS_SUMMARY_REFRESHING = True
+    _refresh_status_summary()
+    return True
+
+
+def _status_summary_keeper_loop() -> None:
+    while not _STATUS_SUMMARY_KEEPER_STOP.is_set():
         try:
-            engine = _safe_engine() if engine is None else engine
-            symbols = None
-            timeframes = None
-            if engine is not None:
-                symbols = list(getattr(engine, "symbols", []) or [])[:5]
-                timeframes = list(getattr(engine, "timeframes", []) or [])[:1]
-            _run_market_analysis({"symbols": symbols, "timeframes": timeframes})
+            _keeper_refresh_once()
+        except Exception as exc:  # the keeper must never die silently
+            logger.debug(f"[FRIDAY_SUPERVISION] status keeper pass failed: {exc}")
+        # Wait (not sleep) so a stop request wakes the loop immediately
+        # instead of after a full interval.
+        _STATUS_SUMMARY_KEEPER_STOP.wait(_STATUS_SUMMARY_KEEPER_INTERVAL_S)
+
+
+def start_status_summary_keeper() -> threading.Thread | None:
+    """Start the snapshot keeper exactly once (idempotent).
+
+    Called from dashboard startup, after the supervision blueprint is
+    registered. Returns the keeper thread, or None when it was already
+    running. Fails soft: a keeper that cannot start leaves the FRD-011
+    read-path behaviour unchanged (first read computes synchronously).
+    """
+    global _STATUS_SUMMARY_KEEPER_THREAD
+    with _STATUS_SUMMARY_KEEPER_LOCK:
+        if _STATUS_SUMMARY_KEEPER_THREAD is not None and _STATUS_SUMMARY_KEEPER_THREAD.is_alive():
+            return None
+        # A previous stop (test harness shutdown) must not block a restart.
+        _STATUS_SUMMARY_KEEPER_STOP.clear()
+        try:
+            thread = threading.Thread(
+                target=_status_summary_keeper_loop,
+                daemon=True,
+                name="stratex-status-summary-keeper",
+            )
+            thread.start()
         except Exception as exc:
-            logger.debug(f"[FRIDAY_SUPERVISION] Market analysis refresh failed: {exc}")
+            logger.debug(f"[FRIDAY_SUPERVISION] status keeper could not start: {exc}")
+            return None
+        _STATUS_SUMMARY_KEEPER_THREAD = thread
+        return thread
+
+
+def stop_status_summary_keeper(timeout: float = 180.0) -> bool:
+    """Stop the snapshot keeper and join every supervision thread it started.
+
+    TASK-REL-070: the keeper loop is infinite and each of its refresh passes
+    can spawn a single-shot ``stratex-market-analysis-refresh`` daemon thread
+    that runs a real ML-ensemble evaluation (24.5 s cold, 69 s under load on
+    Server 1) and logs while it runs. A test process that imports the Stratex
+    dashboard starts the keeper at import time; when the pytest session ends
+    those daemon threads are usually still alive, and CPython finalization
+    then aborts the interpreter (``Fatal Python error: _enter_buffered_busy:
+    could not acquire lock for <_io.BufferedWriter name='<stderr>'> at
+    interpreter shutdown, possibly due to daemon threads`` -> SIGABRT ->
+    exit 134) even though every test passed. That abort failed the
+    fleet-layout gate on board-only diffs 10 times in the
+    2026-11-21/22 window, green on re-run every time.
+
+    This is the shutdown half of the fix: signal the keeper to stop, join
+    it, then join any in-flight analysis/status refresh threads, so no
+    supervision thread is alive when the interpreter finalizes. Production
+    never calls this (the keeper lives for the process lifetime); the root
+    test harness calls it from ``pytest_sessionfinish``. The 180 s default
+    bound exceeds the documented 69 s worst-case refresh. Returns True
+    when no supervision thread is alive afterwards.
+    """
+    global _STATUS_SUMMARY_KEEPER_THREAD
+    _STATUS_SUMMARY_KEEPER_STOP.set()
+    with _STATUS_SUMMARY_KEEPER_LOCK:
+        keeper = _STATUS_SUMMARY_KEEPER_THREAD
+        _STATUS_SUMMARY_KEEPER_THREAD = None
+    if keeper is not None and keeper is not threading.current_thread():
+        keeper.join(timeout=timeout)
+    deadline = time.monotonic() + max(timeout, 0.0)
+    still_alive: list[str] = []
+    for thread in threading.enumerate():
+        if thread is threading.current_thread():
+            continue
+        if thread.name in ("stratex-market-analysis-refresh", "stratex-status-summary-refresh"):
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(timeout=remaining)
+            if thread.is_alive():
+                still_alive.append(thread.name)
+    if keeper is not None and keeper.is_alive():
+        still_alive.append(keeper.name)
+    if still_alive:
+        logger.debug(f"[FRIDAY_SUPERVISION] supervision threads still alive after stop: {still_alive}")
+        return False
+    return True
 
 
 def _get_engine_status_summary() -> dict[str, Any]:
+    global _STATUS_SUMMARY_CACHE, _STATUS_SUMMARY_TS, _STATUS_SUMMARY_REFRESHING
+    now = time.time()
+    cache = _STATUS_SUMMARY_CACHE
+    if cache is not None:
+        age = now - _STATUS_SUMMARY_TS
+        if age < _STATUS_SUMMARY_TTL_S:
+            return cache
+        if age < _STATUS_SUMMARY_MAX_STALE_S:
+            with _STATUS_SUMMARY_LOCK:
+                start = not _STATUS_SUMMARY_REFRESHING
+                if start:
+                    _STATUS_SUMMARY_REFRESHING = True
+            if start:
+                try:
+                    threading.Thread(
+                        target=_refresh_status_summary,
+                        daemon=True,
+                        name="stratex-status-summary-refresh",
+                    ).start()
+                except Exception as exc:
+                    with _STATUS_SUMMARY_LOCK:
+                        _STATUS_SUMMARY_REFRESHING = False
+                    logger.debug(f"[FRIDAY_SUPERVISION] status refresh could not start: {exc}")
+            return cache
+    data = _compute_engine_status_summary()
+    with _STATUS_SUMMARY_LOCK:
+        _STATUS_SUMMARY_CACHE = data
+        _STATUS_SUMMARY_TS = time.time()
+    return data
+
+
+def _compute_engine_status_summary() -> dict[str, Any]:
     overlay = get_advisory_overlay()
     pending = overlay.get_pending_recommendations()
 
     mode = str(getattr(config, "TRADING_MODE", "PAPER")).upper()
 
-    # Refresh market analysis periodically so status reports real conditions.
+    # Keep the market analysis fresh (TASK-VOI-006: ensured in the
+    # background — a status read never waits on the refresh; it serves
+    # the last computed snapshot with its timestamp).
     engine = _safe_engine()
     try:
         _ensure_market_analysis(engine)
@@ -504,6 +821,7 @@ def _get_engine_status_summary() -> dict[str, Any]:
         "market_conditions": trading.get("market_conditions", {}),
         "last_market_analysis": _LAST_MARKET_ANALYSIS,
         "active_strategies": list(getattr(config, "ACTIVE_STRATEGIES", {}).keys()),
+        "ledger_scorecard": _ledger_scorecard_block(),
         "pending_advisories_count": len(pending)
     }
 

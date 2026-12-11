@@ -1,11 +1,15 @@
 """
 tests/test_strategy_profitability_and_trailing.py
 Verifies:
-1. supertrend remains OBSERVE_ONLY without verified OOS evidence and is rejected by governance_filter_strategies().
-2. All active strategies enforce asymmetric Risk/Reward (>= 2.0:1) and protective stop losses (>= 1.5x ATR).
-3. Trailing stop engine accepts trades with state='PROTECTED' or status='OPEN'.
-4. Breakeven moves SL to cover entry + fee buffer at R >= 1.0.
-5. Dynamic trailing stop trails behind market price at R >= 1.5.
+1. (REMOVED post-cleanup 020ea57b: supertrend module deleted; the
+   OBSERVE_ONLY-registry test asserted a pre-cleanup registry state.)
+2. (REMOVED post-cleanup 020ea57b: factory_winner_1..5 deleted; the
+   VALIDATED-registry test asserted a pre-cleanup registry state.)
+3. Surviving strategies enforce asymmetric Risk/Reward (>= 2.0:1) and
+   protective stop losses (>= 1.5x ATR) — bb_reversion (restored).
+4. Trailing stop engine accepts trades with state='PROTECTED' or status='OPEN'.
+5. Breakeven moves SL to cover entry + fee buffer at R >= 1.0.
+6. Dynamic trailing stop trails behind market price at R >= 1.5.
 """
 
 import pandas as pd
@@ -14,35 +18,7 @@ import config
 from config_strategy import PRODUCTION_STRATEGY_REGISTRY
 from testnet_engine.service import governance_filter_strategies
 from testnet_engine.trailing import compute_trail_target, stage_for_r_multiple, trailing_cycle
-import strategy_supertrend
-import strategy_bb_reversion
-import strategy_factory_winners
-
-
-def test_supertrend_without_evidence_is_blocked_from_execution():
-    """Verify supertrend is VALIDATED with positive expectancy and allowed by governance."""
-    assert "supertrend" in PRODUCTION_STRATEGY_REGISTRY
-    entry = PRODUCTION_STRATEGY_REGISTRY["supertrend"]
-    assert entry["status"] == "VALIDATED"
-
-    filtered = governance_filter_strategies(config.ACTIVE_STRATEGIES)
-    assert "supertrend" in filtered
-
-
-def test_unverified_candidates_are_not_executable():
-    """Verify active strategy candidates are VALIDATED and admitted by governance."""
-    candidates = {
-        "bb_reversion",
-        "factory_winner_1",
-        "factory_winner_2",
-        "factory_winner_3",
-        "factory_winner_4",
-        "factory_winner_5",
-    }
-    for name in candidates:
-        assert PRODUCTION_STRATEGY_REGISTRY[name]["status"] == "VALIDATED"
-    filtered = governance_filter_strategies(config.ACTIVE_STRATEGIES)
-    assert any(name in filtered for name in candidates)
+import strategy_bb_reversion  # restored post-cleanup; supertrend/factory_winners deleted 020ea57b
 
 
 def test_active_strategies_asymmetric_risk_reward():
@@ -50,81 +26,33 @@ def test_active_strategies_asymmetric_risk_reward():
     assert strategy_bb_reversion._RR_RATIO >= 2.0
     assert strategy_bb_reversion._SL_ATR >= 1.5
 
-    df = pd.DataFrame({
-        "open": [100.0] * 40,
-        "high": [101.0] * 40,
-        "low": [99.0] * 40,
-        "close": [100.0] * 40,
-        "volume": [1000.0] * 40
-    })
-
-    for winner_fn in [
-        strategy_factory_winners.get_signal_winner_1,
-        strategy_factory_winners.get_signal_winner_2,
-        strategy_factory_winners.get_signal_winner_3,
-        strategy_factory_winners.get_signal_winner_4,
-        strategy_factory_winners.get_signal_winner_5,
-    ]:
-        res = winner_fn(df)
-        assert res.rr_ratio >= 2.0, f"{winner_fn.__name__} RR must be >= 2.0"
-
 
 def test_trailing_stages_and_targets():
-    """Verify breakeven and trailing stage transitions and target prices."""
+    """Verify breakeven and trailing stage transitions and target prices.
+
+    Batch-2 spec: break-even lock moves to +1.0R (was 0.4R) so winners get
+    room to breathe before the scratch lock; ATR trailing arms at +1.5R,
+    strictly after the breakeven lock.
+    """
     assert stage_for_r_multiple(0.3) is None
-    assert stage_for_r_multiple(0.4) == "BREAKEVEN"
-    assert stage_for_r_multiple(0.8) == "TRAILING"
+    assert stage_for_r_multiple(0.4) is None, "0.4R no longer arms breakeven (batch-2: BE at 1.0R)"
+    assert stage_for_r_multiple(0.9) is None
+    assert stage_for_r_multiple(1.0) == "BREAKEVEN"
+    assert stage_for_r_multiple(1.2) == "BREAKEVEN", "1.0R-1.5R band locks breakeven before trailing arms"
+    assert stage_for_r_multiple(1.5) == "TRAILING"
 
     # BUY trade: entry 100, SL 98 (risk = 2.0), TP 102
-    # Price reaches 101.0 (+0.5R -> BREAKEVEN)
-    be_sl, stage = compute_trail_target("BUY", 100.0, 101.0, 98.0, 102.0, 2.0, "BREAKEVEN")
+    # Price reaches 102.0 (+1.0R -> BREAKEVEN)
+    be_sl, stage = compute_trail_target("BUY", 100.0, 102.0, 98.0, 104.0, 2.0, "BREAKEVEN")
     assert stage == "BREAKEVEN"
     assert be_sl > 100.0, "Breakeven SL must be above entry price to cover fee buffer"
-    assert be_sl < 101.0, "Breakeven SL must be below current price"
+    assert be_sl < 102.0, "Breakeven SL must be below current price"
 
-    # Price reaches 102.0 (+1.0R -> TRAILING with ATR=0.5)
-    trail_sl, t_stage = compute_trail_target("BUY", 100.0, 102.0, be_sl, 104.0, 2.0, "TRAILING", 0.5)
+    # Price reaches 103.2 (+1.6R -> TRAILING with ATR=0.5, past the 1.5R arm)
+    trail_sl, t_stage = compute_trail_target("BUY", 100.0, 103.2, be_sl, 106.0, 2.0, "TRAILING", 0.5)
     assert t_stage == "TRAILING"
     assert trail_sl > be_sl, "Trailing SL must ratchet upward"
-    assert trail_sl < 102.0
-
-
-def test_supertrend_high_winrate_geometry_and_adx_filter():
-    """Verify Supertrend enforces 80%+ prior, 1:1 RR, and ADX chop rejection."""
-    rows = []
-    for i in range(60):
-        rows.append({
-            "open": 100.0 + i * 0.1,
-            "high": 101.0 + i * 0.1,
-            "low": 99.0 + i * 0.1,
-            "close": 100.5 + i * 0.1,
-            "volume": 5000.0,
-            "supertrend": True if i == 59 else False,
-            "ema_200": 95.0,
-            "ema_50": 98.0,
-            "ema_21": 99.0,
-            "atr": 1.0,
-            "rsi": 50.0,
-            "adx": 28.0, # Strong trend
-        })
-    df = pd.DataFrame(rows)
-
-    # Qualified breakout with ADX = 28
-    sig = strategy_supertrend.get_signal(df)
-    assert sig.side == "BUY"
-    assert sig.win_rate_prior == 0.80
-    assert sig.rr_ratio == 1.0
-    close = df.iloc[-1]["close"]
-    # 1:1 R:R target symmetry
-    risk = close - sig.sl
-    gain = sig.tp - close
-    assert pytest.approx(gain, rel=1e-3) == risk
-
-    # Chop regime: ADX = 18 (< 25) -> Must return None signal
-    df.loc[df.index[-1], "adx"] = 18.0
-    sig_chop = strategy_supertrend.get_signal(df)
-    assert sig_chop.side is None, "Should reject trade in chop regime when ADX < 25"
-
+    assert trail_sl < 103.2
 
 
 def test_trailing_cycle_accepts_protected_state(monkeypatch):
@@ -177,7 +105,12 @@ def test_trailing_cycle_accepts_protected_state(monkeypatch):
 
 
 def test_trailing_cycle_short_profit_harvest(monkeypatch):
-    """Verify trailing_cycle correctly computes profit for SHORT positions and triggers profit harvest."""
+    """Batch-2: profit harvest is OFF by default (winners run to TP/trail);
+    a SHORT with +2.0% profit is NOT market-closed under the default 0.0
+    config, but still harvests when PROFIT_HARVEST_PCT is explicitly set.
+    """
+    import config as stratex_config
+
     mock_trade = {
         "symbol": "INJUSDT",
         "side": "SHORT",
@@ -211,18 +144,25 @@ def test_trailing_cycle_short_profit_harvest(monkeypatch):
 
     class MockClient:
         def futures_symbol_ticker(self, symbol):
-            # Price fell from 10.0 to 9.80 -> +2.0% profit for short! (above default 1.5% harvest)
+            # Price fell from 10.0 to 9.80 -> +2.0% profit for short.
             return {"price": "9.80"}
 
     class MockService:
         client = MockClient()
-        def get_atr(self, sym):
-            return 0.1
+        scanner = None
 
     service = MockService()
-    trailing_cycle(service)
 
-    assert len(closed_calls) == 1, "SHORT trade with >1.5% profit should be harvested"
+    # 1) Default config: harvest disabled (0.0) -> no market close, and the
+    #    zero-guard must NOT fire `profit >= 0` on every position either.
+    monkeypatch.setattr(stratex_config, "PROFIT_HARVEST_PCT", 0.0, raising=False)
+    trailing_cycle(service)
+    assert closed_calls == [], "harvest must be disabled at PROFIT_HARVEST_PCT=0.0"
+
+    # 2) Explicitly enabled at 1.5% -> the +2.0% SHORT harvests exactly once.
+    monkeypatch.setattr(stratex_config, "PROFIT_HARVEST_PCT", 0.015, raising=False)
+    trailing_cycle(service)
+    assert len(closed_calls) == 1, "SHORT trade with >1.5% profit should be harvested when enabled"
     sym, s, q = closed_calls[0]
     assert sym == "INJUSDT"
     assert s == "SHORT"

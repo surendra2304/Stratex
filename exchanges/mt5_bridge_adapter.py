@@ -6,6 +6,7 @@ MetaTrader5 dependency and never falls back to fabricated prices or positions.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -96,10 +97,18 @@ class MT5BridgeAdapter(BaseExchange):
         data = self._request("GET", "/v1/account")
         if self.demo_only and not data.get("demo", False):
             raise MT5BridgeError("Refusing non-demo MT5 account.")
-        currency = str(data.get("currency", "USD"))
-        balance = float(data.get("balance", 0))
-        equity = float(data.get("equity", balance))
-        margin = float(data.get("margin", 0))
+        currency = str(data.get("currency", "USD")).strip().upper()
+        try:
+            balance = float(data["balance"])
+            equity = float(data.get("equity", balance))
+            margin = float(data.get("margin", 0))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MT5BridgeError("MT5 account balance is missing or invalid.") from exc
+        if not currency or any(
+            not math.isfinite(value) or value < 0
+            for value in (balance, equity, margin)
+        ):
+            raise MT5BridgeError("MT5 account balance/equity/margin is invalid.")
         return {currency: UnifiedBalance(currency, free=max(0.0, equity - margin), used=margin, total=equity)}
 
     def get_positions(self) -> list[UnifiedPosition]:

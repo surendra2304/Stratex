@@ -84,7 +84,9 @@ def test_frontend_js_zero_duplicate_functions_and_zero_dead_ids():
 
     # Check dead DOM queries
     queried_ids = set(re.findall(r'(?:getElementById|\$)\(["\']([^"\']+)["\']\)', js))
-    missing_ids = queried_ids - html_ids
+    dynamic_markup = "\n".join(re.findall(r"\.innerHTML\s*=\s*'([^']*)'", js))
+    dynamically_created_ids = set(re.findall(r'id=["\']([^"\']+)["\']', dynamic_markup))
+    missing_ids = queried_ids - html_ids - dynamically_created_ids
     assert len(missing_ids) == 0, f"Found queries for missing HTML IDs in app.js: {missing_ids}"
 
     # Check JS syntax with Node if available

@@ -1,6 +1,5 @@
-import pytest
 
-from scripts.reconciliation_worker import reconcile_worker_configuration_error
+from Stratex.scripts.reconciliation_worker import reconcile_worker_configuration_error
 
 
 def demo_binance_env(monkeypatch):

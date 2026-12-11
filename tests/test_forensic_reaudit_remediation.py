@@ -5,10 +5,8 @@ import numpy as np
 import pandas as pd
 
 import strategy_adx_ema
-import strategy_bollinger
-import strategy_breakout_vol
 import strategy_hybrid
-import strategy_ml
+import strategy_ml  # post-cleanup survivors (020ea57b deleted bollinger/breakout_vol)
 from backtest_engine import BacktestEngine
 from features import add_features
 from paper_engine.portfolio import PaperPortfolio
@@ -30,87 +28,6 @@ def test_startup_environment_variable_handling(pinned_testnet_mode):
             
             svc = TestnetService()
             assert svc is not None
-
-
-def test_volume_breakout_strategy_signal_generation():
-    """Verify strategy_breakout_vol produces valid BUY and SELL signals on breakout candles."""
-    n = 25
-    timestamps = pd.date_range("2026-08-20 00:00", periods=n, freq="5min")
-    
-    # 1. Bullish breakout DataFrame
-    highs = [100.0 + i * 0.1 for i in range(n - 1)] + [115.0]
-    lows = [99.0 + i * 0.1 for i in range(n - 1)] + [104.0]
-    closes = [99.5 + i * 0.1 for i in range(n - 1)] + [110.0]
-    volumes = [100.0] * (n - 1) + [500.0] # 5x average volume
-    
-    df_buy = pd.DataFrame({
-        "timestamp": timestamps,
-        "open": [99.5] * n,
-        "high": highs,
-        "low": lows,
-        "close": closes,
-        "volume": volumes,
-        "atr": [1.0] * n
-    })
-    
-    res_buy = strategy_breakout_vol.get_signal(df_buy)
-    assert res_buy.side == "BUY"
-    assert res_buy.sl < df_buy["close"].iloc[-1]
-    assert res_buy.tp > df_buy["close"].iloc[-1]
-    assert res_buy.confidence == 0.50
-    assert res_buy.rr_ratio == 2.0
-
-    # 2. Bearish breakdown DataFrame
-    highs_sell = [100.0 - i * 0.1 for i in range(n - 1)] + [95.0]
-    lows_sell = [99.0 - i * 0.1 for i in range(n - 1)] + [80.0]
-    closes_sell = [99.5 - i * 0.1 for i in range(n - 1)] + [85.0]
-    df_sell = pd.DataFrame({
-        "timestamp": timestamps,
-        "open": [99.5] * n,
-        "high": highs_sell,
-        "low": lows_sell,
-        "close": closes_sell,
-        "volume": volumes,
-        "atr": [1.0] * n
-    })
-    
-    res_sell = strategy_breakout_vol.get_signal(df_sell)
-    assert res_sell.side == "SELL"
-    assert res_sell.sl > df_sell["close"].iloc[-1]
-    assert res_sell.tp < df_sell["close"].iloc[-1]
-
-
-def test_bollinger_strategy_mean_reversion_logic():
-    """Verify Bollinger strategy triggers BUY on oversold bounce and SELL on overbought reversion."""
-    n = 25
-    timestamps = pd.date_range("2026-08-20 00:00", periods=n, freq="15min")
-    
-    # Oversold below lower band with RSI < 35
-    df_buy = pd.DataFrame({
-        "timestamp": timestamps,
-        "close": [100.0] * (n - 1) + [90.0],
-        "bb_lower": [95.0] * n,
-        "bb_upper": [105.0] * n,
-        "rsi": [50.0] * (n - 1) + [25.0], # RSI oversold
-        "atr": [2.0] * n
-    })
-    res_buy = strategy_bollinger.get_signal(df_buy)
-    assert res_buy.side == "BUY"
-    assert res_buy.confidence == 0.48
-    assert res_buy.rr_ratio == 2.0
-
-    # Overbought above upper band with RSI > 65
-    df_sell = pd.DataFrame({
-        "timestamp": timestamps,
-        "close": [100.0] * (n - 1) + [110.0],
-        "bb_lower": [95.0] * n,
-        "bb_upper": [105.0] * n,
-        "rsi": [50.0] * (n - 1) + [75.0], # RSI overbought
-        "atr": [2.0] * n
-    })
-    res_sell = strategy_bollinger.get_signal(df_sell)
-    assert res_sell.side == "SELL"
-    assert res_sell.confidence == 0.48
 
 
 def test_supertrend_ratcheting_band_assignment_in_features():
@@ -140,8 +57,6 @@ def test_strategy_namedtuple_schema_uniformity():
     """Verify all strategies provide .confidence and .win_rate_prior attributes without AttributeError."""
     strategies = [
         strategy_adx_ema,
-        strategy_bollinger,
-        strategy_breakout_vol,
         strategy_hybrid,
         strategy_ml
     ]

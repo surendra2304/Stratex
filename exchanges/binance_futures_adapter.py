@@ -1,12 +1,13 @@
 """
-exchanges/binance_futures_adapter.py — Binance USD-M Futures Adapter (Testnet/Live).
+exchanges/binance_futures_adapter.py — Binance USD-M Futures Adapter (Demo/Live).
 
 Features:
 - Real balance/equity from futures account
 - Real positions with unrealized PnL
 - Native SL/TP on orders
 - Real candles from Binance API (no Yahoo)
-- Testnet/Live switchable
+- Demo/Live switchable (the classic-testnet venue was retired by owner
+  decision 2026-11-15, TASK-STR-RETIRE-001; TASK-STR-FWD-032 excised it)
 - Cloud-native: Pure REST, no gateway needed
 """
 from __future__ import annotations
@@ -32,17 +33,53 @@ from logger import get_logger
 
 logger = get_logger("binance_futures_adapter")
 
+# TASK-STR-RISK-001: the owner's leverage pin is 3x (demo-fapi). The env
+# value is a request, not an authority — code clamps it to this ceiling so
+# no .env edit or deployment variable can silently raise leverage above
+# the pin. Lower values in env are honoured (they only reduce risk).
+OWNER_LEVERAGE_PIN = 3
+
+
+def _env_flag(name: str, default: str = "false") -> bool:
+    """True when the env var holds a truthy value (1/true/yes/on, case-insensitive)."""
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _live_trading_authorized() -> bool:
+    """True only when BOTH live-trading gates are open (TASK-STR-SAFETY-001).
+
+    1. The env opt-in ALLOW_LIVE_TRADING=true, AND
+    2. the code-level PERMANENT SECURITY INVARIANT in config.py
+       (LIVE_TRADING_ENABLED) has been flipped by a human editing source.
+
+    Environment alone can NEVER authorize live trading: with the shipped
+    invariant (False) this always returns False, so no env change, .env
+    edit, or deployment variable can unlock live endpoints — only a
+    deliberate, reviewable code change can. A failure to import config
+    fails closed. Default false: this adapter refuses to construct against
+    live endpoints (and refuses live order paths) unless both gates hold —
+    the same invariant exchange_implementations.py enforces for its adapters.
+    """
+    if not _env_flag("ALLOW_LIVE_TRADING", "false"):
+        return False
+    try:
+        import config as _stratex_config
+
+        return bool(getattr(_stratex_config, "LIVE_TRADING_ENABLED", False))
+    except Exception:
+        return False
+
 
 class BinanceFuturesAdapter(BaseExchange):
     """
-    Binance USD-M Futures Adapter (Testnet/Live).
+    Binance USD-M Futures Adapter (Demo/Live).
     
     Features:
     - Real balance/equity from futures account
     - Real positions with unrealized PnL
     - Native SL/TP on orders (bracket orders)
     - Real candles from Binance API
-    - Testnet/Live switchable
+    - Demo/Live switchable (classic-testnet retired 2026-11-15; TASK-STR-FWD-032)
     - Cloud-native: Pure REST, no gateway
     """
 
@@ -50,7 +87,6 @@ class BinanceFuturesAdapter(BaseExchange):
         self,
         api_key: str = "",
         secret_key: str = "",
-        testnet: bool = True,
     ):
         capabilities = ExchangeCapabilities(
             supports_futures=True,
@@ -66,27 +102,60 @@ class BinanceFuturesAdapter(BaseExchange):
         self.api_key = api_key or os.getenv("BINANCE_API_KEY", "")
         self.secret_key = secret_key or os.getenv("BINANCE_API_SECRET", "")
 
-        # Environment: BINANCE_ENV=demo|testnet|live (demo.binance.com is a
-        # separate host from the legacy testnet, and keys are not interchangeable)
+        # TASK-TRUST-001 fail-closed gate, checked BEFORE any venue resolution:
+        # TRADING_MODE=LIVE stays permanently blocked by design regardless of
+        # ALLOW_LIVE_TRADING, mirroring exchange_implementations.py.
+        trading_mode = os.environ.get("TRADING_MODE", "TESTNET").upper()
+        if trading_mode == "LIVE" or os.environ.get("LIVE_TRADING_ENABLED") == "1":
+            raise PermissionError(
+                "SECURITY CRITICAL: LIVE trading is permanently blocked by design "
+                f"(venue=binance_futures, TRADING_MODE={trading_mode})."
+            )
+
+        # Environment: BINANCE_ENV=demo|live (demo-fapi is the only
+        # non-production venue; keys are not interchangeable across venues).
+        # The classic-testnet venue was retired by owner decision 2026-11-15
+        # (TASK-STR-RETIRE-001) and excised here (TASK-STR-FWD-032): a testnet
+        # resolution, or an unset BINANCE_ENV, is refused fail-closed instead
+        # of silently resolving to the retired venue.
         env = (os.getenv("BINANCE_ENV", "") or "").strip().lower()
         if env in ("live", "prod", "production", "real"):
             self.environment = "live"
         elif env in ("demo", "demo_trading", "demotrading"):
             self.environment = "demo"
-        elif env == "testnet":
-            self.environment = "testnet"
+        elif env == "testnet" or not env:
+            raise PermissionError(
+                "SECURITY CRITICAL: BINANCE_ENV=testnet (or unset) resolves to the retired "
+                "Binance classic-testnet venue (testnet.binancefuture.com), retired by owner "
+                "decision 2026-11-15 (TASK-STR-RETIRE-001). Set BINANCE_ENV=demo."
+            )
         else:
-            self.environment = "testnet" if testnet else "live"
+            raise PermissionError(
+                f"SECURITY CRITICAL: unrecognized BINANCE_ENV={env!r}; set BINANCE_ENV=demo."
+            )
 
         self.testnet = self.environment != "live"
 
-        # API endpoints
+        # API endpoints (demo is the only non-production venue)
         if self.environment == "live":
             self.base_url = "https://fapi.binance.com"
-        elif self.environment == "demo":
-            self.base_url = "https://demo-fapi.binance.com"
         else:
-            self.base_url = "https://testnet.binancefuture.com"
+            self.base_url = "https://demo-fapi.binance.com"
+
+        # A live-endpoint adapter must never exist without the owner's explicit
+        # opt-in. Checked BEFORE any network activity (_sync_time /
+        # _ensure_position_mode fire signed requests), so an unguarded live
+        # resolution cannot even reach fapi.binance.com. (The permanent
+        # TRADING_MODE=LIVE block now runs before venue resolution, above.)
+        if self.environment == "live" and not _live_trading_authorized():
+            raise PermissionError(
+                "SECURITY CRITICAL: refusing to construct a live-endpoint "
+                "BinanceFuturesAdapter without explicit ALLOW_LIVE_TRADING=true "
+                "AND the code-level LIVE_TRADING_ENABLED invariant in config.py "
+                f"flipped by a human code edit (resolved environment={self.environment}, "
+                f"base_url={self.base_url}). Environment alone can never authorize "
+                "live trading. Set BINANCE_ENV=demo."
+            )
 
         logger.info(f"[BINANCE_FUTURES] Environment: {self.environment} ({self.base_url})")
 
@@ -116,7 +185,35 @@ class BinanceFuturesAdapter(BaseExchange):
         self._symbol_cache: Optional[Dict] = None
         self._exchange_info: Optional[Dict] = None
         self._leverage_set: set = set()
-        self.target_leverage = int(os.getenv("BINANCE_LEVERAGE", "3"))
+        _lev_raw = int(os.getenv("BINANCE_LEVERAGE", "3"))
+        if _lev_raw > OWNER_LEVERAGE_PIN:
+            logger.warning(
+                f"[BINANCE_FUTURES] BINANCE_LEVERAGE={_lev_raw} exceeds the "
+                f"owner pin {OWNER_LEVERAGE_PIN}x; clamped (TASK-STR-RISK-001)"
+            )
+            _lev_raw = OWNER_LEVERAGE_PIN
+        self.target_leverage = max(1, _lev_raw)
+
+    def _enforce_no_live_trading(self) -> None:
+        """Re-checked on every order/cancel path (defense in depth).
+
+        Covers the window after construction where the environment could have
+        been re-resolved or env changed: TRADING_MODE=LIVE /
+        LIVE_TRADING_ENABLED=1 is permanently blocked, and a live-endpoint
+        adapter still requires ALLOW_LIVE_TRADING=true (TASK-TRUST-001).
+        """
+        trading_mode = os.environ.get("TRADING_MODE", "TESTNET").upper()
+        if trading_mode == "LIVE" or os.environ.get("LIVE_TRADING_ENABLED") == "1":
+            raise PermissionError(
+                "SECURITY CRITICAL: LIVE trading is permanently blocked by design "
+                f"(venue=binance_futures, TRADING_MODE={trading_mode})."
+            )
+        if self.environment == "live" and not _live_trading_authorized():
+            raise PermissionError(
+                "SECURITY CRITICAL: live-endpoint order refused without explicit "
+                "ALLOW_LIVE_TRADING=true AND the code-level LIVE_TRADING_ENABLED "
+                "invariant in config.py (venue=binance_futures)."
+            )
 
     def _ensure_position_mode(self) -> None:
         """Prefer one-way mode; fall back to tagging orders with positionSide."""
@@ -205,7 +302,6 @@ class BinanceFuturesAdapter(BaseExchange):
             import base64
 
             if self.key_type == "ed25519":
-                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
                 raw = self._private_key.sign(query_string.encode("utf-8"))
             else:
@@ -291,15 +387,6 @@ class BinanceFuturesAdapter(BaseExchange):
 
     def _delete(self, endpoint: str, signed: bool = False, **kwargs) -> Optional[Dict]:
         return self._request("DELETE", endpoint, signed=signed, **kwargs)
-
-    # ------------------------------------------------------------------------
-    # Symbol handling
-    # ------------------------------------------------------------------------
-    def normalize_symbol(self, symbol: str) -> str:
-        return symbol.upper().replace("_", "").replace("-", "")
-
-    def denormalize_symbol(self, unified_symbol: str) -> str:
-        return unified_symbol.upper()
 
     # ------------------------------------------------------------------------
     # BaseExchange implementation
@@ -408,7 +495,19 @@ class BinanceFuturesAdapter(BaseExchange):
         return data
 
     def get_realized_pnl(self, symbol: str, since_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Sum realised PnL and commission from the account's own trade history."""
+        """Sum realised PnL and commission from the account's own trade history.
+
+        TASK-P22-903: the venue read is deliberately NOT startTime-bounded.
+        LEDGER-001 proved a startTime-bounded /fapi/v1/userTrades call
+        silently misses recent fills on demo-fapi, and the daemon's SL/TP
+        reconciler then booked the close at gross 0.0 (the zero-gross
+        bookings behind the Dec-7 residual -60.67: 8 FORWARD_TEST closes
+        booked at $0 whose venue fills the startTime-bounded read had
+        missed). Fetch the recent fills without startTime — the same read
+        the STR-044 reconciler uses — and apply the since_ms floor
+        client-side, so a venue-side miss can no longer come back as a
+        zero-fill zeros dict.
+        """
         zeros: Dict[str, Any] = {
             "gross": 0.0,
             "fees": 0.0,
@@ -418,7 +517,13 @@ class BinanceFuturesAdapter(BaseExchange):
             "last_time": 0,
         }
         try:
-            trades = self.get_user_trades(symbol, start_ms=since_ms)
+            trades = self.get_user_trades(symbol, limit=1000)
+            if since_ms is not None:
+                floor = int(since_ms)
+                trades = [
+                    t for t in trades
+                    if int(t.get("time") or 0) >= floor
+                ]
 
             gross = 0.0
             fees = 0.0
@@ -478,11 +583,17 @@ class BinanceFuturesAdapter(BaseExchange):
     def min_notional(self, symbol: str) -> float:
         return float(self._symbol_filters(symbol).get("minNotional", 0) or 0)
 
-    def _ensure_leverage(self, symbol: str) -> None:
-        """Set a low leverage so a single position can't be liquidated easily."""
+    def _ensure_leverage(self, symbol: str) -> bool:
+        """Confirm the pinned leverage is set on the venue for this symbol.
+
+        TASK-STR-RISK-001: returns True only when the venue has accepted
+        the leverage setting (or it was already confirmed this session).
+        Previously a failed POST was silently ignored and the order went
+        out at whatever leverage the symbol happened to carry.
+        """
         sym = self.denormalize_symbol(symbol)
         if sym in self._leverage_set:
-            return
+            return True
         res = self._post(
             "/fapi/v1/leverage",
             signed=True,
@@ -490,6 +601,12 @@ class BinanceFuturesAdapter(BaseExchange):
         )
         if res is not None:
             self._leverage_set.add(sym)
+            return True
+        logger.error(
+            f"[BINANCE_FUTURES] Leverage confirmation failed for {sym}; "
+            "order paths must refuse (TASK-STR-RISK-001)"
+        )
+        return False
 
     def get_orderbook(self, symbol: str, limit: int = 20) -> Dict[str, List[List[float]]]:
         data = self._get("/fapi/v1/depth", params={"symbol": self.denormalize_symbol(symbol), "limit": limit})
@@ -511,6 +628,7 @@ class BinanceFuturesAdapter(BaseExchange):
         take_profit: Optional[float] = None,
     ) -> UnifiedOrderResult:
         """Place order with native SL/TP (bracket order via OCO or separate)."""
+        self._enforce_no_live_trading()
         u_sym = self.denormalize_symbol(symbol)
         side = side.upper()
         if side not in ("BUY", "SELL", "LONG", "SHORT"):
@@ -519,7 +637,12 @@ class BinanceFuturesAdapter(BaseExchange):
         binance_side = "BUY" if side in ("BUY", "LONG") else "SELL"
         order_type = order_type.upper()
 
-        self._ensure_leverage(symbol)
+        if not self._ensure_leverage(symbol):
+            raise RuntimeError(
+                f"[BINANCE_FUTURES] Refusing order for {symbol}: leverage "
+                f"could not be confirmed at the pinned {self.target_leverage}x "
+                "(TASK-STR-RISK-001 fail-closed)"
+            )
 
         if order_type == "MARKET":
             binance_type = "MARKET"
@@ -656,6 +779,21 @@ class BinanceFuturesAdapter(BaseExchange):
         if take_profit:
             submit("TAKE_PROFIT_MARKET", take_profit)
 
+    def place_protective_orders(
+        self, symbol: str, side: str, quantity: float,
+        stop_loss: float | None, take_profit: float | None,
+    ) -> None:
+        """Attach an SL/TP bracket to an already-open position.
+
+        TASK-STR-FWD-031: the overlay manager uses this to arm the
+        venue bracket on a held position that has none (opened before
+        brackets existed). Thin wrapper over _place_sl_tp, which
+        places closePosition conditional algo orders — one pair covers
+        the whole position, so quantity is informational only. A
+        rejected leg is logged by _place_sl_tp as UNPROTECTED.
+        """
+        self._place_sl_tp(symbol, side, quantity, stop_loss, take_profit)
+
     def get_open_algo_orders(self, symbol: str) -> List[Dict]:
         """List open conditional (algo) orders for a symbol."""
         data = self._get(
@@ -668,6 +806,7 @@ class BinanceFuturesAdapter(BaseExchange):
         return data or []
 
     def cancel_algo_order(self, algo_id: Any) -> bool:
+        self._enforce_no_live_trading()
         data = self._delete(
             "/fapi/v1/algoOrder",
             signed=True,
@@ -745,6 +884,7 @@ class BinanceFuturesAdapter(BaseExchange):
         return result
 
     def cancel_order(self, symbol: str, order_id: str) -> bool:
+        self._enforce_no_live_trading()
         data = self._delete("/fapi/v1/order", signed=True, params={"symbol": self.denormalize_symbol(symbol), "orderId": order_id})
         return data is not None
 

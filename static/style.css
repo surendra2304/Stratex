@@ -206,6 +206,14 @@ tbody tr:hover td { background: rgba(255,255,255,.018); }
 .feed-tag { color: var(--mint) !important; }
 .market-footnote { margin-top: 15px; color: var(--ink-dim); font-size: 9px; }
 .signal-list { display: grid; }
+.intelx-headline-disclaimer { margin: -4px 0 14px; color: var(--ink-dim); font-size: 10px; }
+.intelx-headline-list { display: grid; gap: 8px; }
+.intelx-headline-card { min-width: 0; padding: 13px 14px; border: 1px solid var(--line); border-left: 2px solid rgba(242,198,121,.55); border-radius: 8px; background: linear-gradient(145deg, rgba(255,255,255,.025), rgba(255,255,255,.006)); }
+.intelx-headline-meta, .intelx-headline-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; }
+.intelx-headline-time { color: var(--ink-dim); font: 8px var(--mono); }
+.intelx-headline-card h3 { margin: 10px 0; color: var(--ink); font-size: 12px; font-weight: 600; line-height: 1.5; }
+.intelx-headline-foot > span:first-child { color: var(--ink-soft); font: 9px var(--mono); }
+.intelx-evidence-tag { color: var(--amber); font: 8px var(--mono); letter-spacing: .03em; }
 .signal-row { display: grid; grid-template-columns: 145px 110px 70px minmax(110px,1fr) 105px minmax(140px,2fr); gap: 12px; align-items: center; min-height: 43px; border-top: 1px solid var(--line); font: 9px var(--mono); }
 .signal-time, .signal-strategy, .signal-reason { overflow: hidden; color: var(--ink-dim); text-overflow: ellipsis; white-space: nowrap; }
 .signal-side { color: var(--ink-soft); }
@@ -388,3 +396,33 @@ tbody tr:hover td { background: rgba(180,244,107,.04); }
   .sidebar, .topbar, .page-heading, .metric-card { animation: none; }
   .live-dot, .engine-ring[data-state="online"] { animation: none; }
 }
+
+/* ===== Sector heatmap (TASK-IG2-WEB-04) ===== */
+.heatmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 9px; }
+.heatmap-tile { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; min-width: 0; }
+.heatmap-sector { font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-soft); }
+.heatmap-change { font-family: var(--mono); font-size: 20px; font-weight: 600; color: var(--ink); }
+.heatmap-members { font-family: var(--mono); font-size: 9px; line-height: 1.5; color: var(--ink-dim); overflow-wrap: anywhere; }
+.heatmap-count { font-size: 9px; color: var(--ink-dim); }
+
+/* ===== Command palette (TASK-IG2-WEB-05) ===== */
+.palette-kbd { font-family: var(--mono); font-size: 9px; padding: 1px 5px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--ink-dim); }
+.palette-overlay { position: fixed; inset: 0; z-index: 60; background: rgba(3, 4, 9, .62); display: flex; align-items: flex-start; justify-content: center; padding: 12vh 16px 16px; }
+.palette-overlay[hidden] { display: none; }
+.palette { width: min(560px, 100%); background: var(--surface-raised); border: 1px solid var(--line-strong); border-radius: 12px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, .45); }
+.palette-input { width: 100%; padding: 14px 16px; background: var(--surface); border: none; border-bottom: 1px solid var(--line); color: var(--ink); font: 500 14px var(--sans); outline: none; }
+.palette-list { list-style: none; margin: 0; padding: 6px; max-height: 320px; overflow-y: auto; }
+.palette-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; color: var(--ink-soft); }
+.palette-item.active { background: var(--surface-soft); color: var(--ink); }
+.palette-item-hint { font-family: var(--mono); font-size: 9px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-dim); }
+.palette-empty { padding: 12px 10px; font-size: 13px; color: var(--ink-dim); }
+.palette-foot { padding: 8px 16px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 9px; letter-spacing: .08em; color: var(--ink-dim); }
+
+/* ===== Persisted widget layouts (TASK-IG2-WEB-06) ===== */
+.layout-panel { position: relative; }
+.layout-drag-handle { cursor: grab; }
+.layout-drag-handle:active { cursor: grabbing; }
+.layout-dragging { opacity: .72; outline: 1px dashed var(--lime); outline-offset: -1px; }
+.layout-resize-handle { position: absolute; right: 5px; bottom: 5px; width: 14px; height: 14px; cursor: nwse-resize; opacity: 0; transition: opacity .15s ease; background: linear-gradient(135deg, transparent 50%, var(--ink-dim) 50%, var(--ink-dim) 60%, transparent 60%, transparent 75%, var(--ink-dim) 75%); border-radius: 0 0 8px 0; }
+.layout-panel:hover .layout-resize-handle, .layout-panel:focus-within .layout-resize-handle { opacity: .8; }
+@media (prefers-reduced-motion: reduce) { .layout-resize-handle { transition: none; } }
